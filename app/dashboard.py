@@ -239,7 +239,7 @@ tabs = st.tabs(["Workbench", "Comparison & Diff", "BUSI Data Audit", "Benchmark 
 with tabs[0]:
     with st.container(border=True):
         c_src, c_main = st.columns([1.15, 2.85])
-        input_mode = c_src.radio("Image Source", ["BUSI Dataset (val/test)", "Upload Image"], horizontal=True)
+        input_mode = c_src.radio("Image Source", ["BUSI Dataset (val/test)", "Upload Image"], index=(0 if (MANIFEST_CSV.exists() and busi_root is not None) else 1), horizontal=True)
 
         raw_pil = None; gt_mask_up = None; upload_tok = None
         row_df = None; split_name = "upload"; true_label = "unknown"; has_mask = False; sample_id = ""
@@ -460,62 +460,65 @@ with tabs[0]:
 # TAB 2: COMPARISON & DIFF
 # =====================================================================
 with tabs[1]:
-    lc = st.session_state["lc"]
-    e2_map = lc["oc_orig"]["orig_map"]
-    mean_map = lc["oc_orig"]["mean_only_map"]
-    e3_map = apply_variance_penalty(lc["oc_orig"]["r_bar_raw"], lc["oc_orig"]["var_map"], lam=lam_val, normalize=True)
-    diff_map = upsample_map(e3_map) - upsample_map(e2_map)
-    lim = max(0.05, float(np.abs(diff_map).max()))
+    if "lc" not in st.session_state:
+        st.info("Load or upload an ultrasound image in the Workbench tab first.")
+    else:
+        lc = st.session_state["lc"]
+        e2_map = lc["oc_orig"]["orig_map"]
+        mean_map = lc["oc_orig"]["mean_only_map"]
+        e3_map = apply_variance_penalty(lc["oc_orig"]["r_bar_raw"], lc["oc_orig"]["var_map"], lam=lam_val, normalize=True)
+        diff_map = upsample_map(e3_map) - upsample_map(e2_map)
+        lim = max(0.05, float(np.abs(diff_map).max()))
 
-    sec_bar("OC-WAR Ablation & Signed Difference Map (E3 − E2)", f"Sample: {lc['sample_id']} · live λ={lam_val:.1f}")
-    dc = st.columns(4)
-    image_card(dc[0], "E2: Orig Rollout", "single forward pass", lc["img_raw"], upsample_map(e2_map), cmap=cmap_choice, alpha=alpha_val)
-    image_card(dc[1], "Ablation: Mean (λ=0)", "no variance penalty", lc["img_raw"], upsample_map(mean_map), cmap=cmap_choice, alpha=alpha_val)
-    image_card(dc[2], f"E3: OC-WAR (λ={lam_val:.1f})", "with exp(-λV) penalty", lc["img_raw"], upsample_map(e3_map), cmap=cmap_choice, alpha=alpha_val)
-    image_card(dc[3], "Signed Diff (E3 − E2)", "blue=suppressed · red=elevated", diff_map, cmap="RdBu_r", vlim=(-lim, lim), cbar=True)
+        sec_bar("OC-WAR Ablation & Signed Difference Map (E3 − E2)", f"Sample: {lc['sample_id']} · live λ={lam_val:.1f}")
+        dc = st.columns(4)
+        image_card(dc[0], "E2: Orig Rollout", "single forward pass", lc["img_raw"], upsample_map(e2_map), cmap=cmap_choice, alpha=alpha_val)
+        image_card(dc[1], "Ablation: Mean (λ=0)", "no variance penalty", lc["img_raw"], upsample_map(mean_map), cmap=cmap_choice, alpha=alpha_val)
+        image_card(dc[2], f"E3: OC-WAR (λ={lam_val:.1f})", "with exp(-λV) penalty", lc["img_raw"], upsample_map(e3_map), cmap=cmap_choice, alpha=alpha_val)
+        image_card(dc[3], "Signed Diff (E3 − E2)", "blue=suppressed · red=elevated", diff_map, cmap="RdBu_r", vlim=(-lim, lim), cbar=True)
 
-    sec_bar("Prediction Shift & Per-Image Occlusion Sweep", "Contrast prediction consistency vs. explanation stability")
-    cl, cr = st.columns([1.25, 1.0])
-    with cl:
-        with st.container(border=True):
-            pf = prob_shift_fig(lc["pra"], lc["pra_o"], lc["prb"], lc["prb_o"], lc["occ_pct"])
-            st.pyplot(pf, use_container_width=True); plt.close(pf)
-    with cr:
-        with st.container(border=True):
-            st.markdown('<p class="panel-head">Live Occlusion Curve (This Image)</p><p class="panel-sub">Sweeps 0%, 20%, 40%, 60%, 70% masking</p>', unsafe_allow_html=True)
-            if st.button("Compute Sweep Curve (~4s on CPU)", use_container_width=True):
-                models, _ = load_both_models()
-                ma, mb = models["model_a"]["model"], models["model_b"]["model"]
-                lvls = [0.0, 0.2, 0.4, 0.6, 0.7]
-                r_e1, r_e2 = [], []
-                with st.spinner("Running 5 occlusion levels..."):
-                    for p in lvls:
-                        if p == 0.0:
-                            r_e1.append(1.0); r_e2.append(1.0)
-                        else:
-                            vm = sample_patch_masks(1, 14, (p, p), rng=np.random.default_rng(lc["seed"] + int(p * 100)))
-                            xo_a = apply_patch_mask_to_tensor(lc["xa"].to(next(ma.parameters()).device), vm, 16, 0.0)[0]
-                            xo_b = apply_patch_mask_to_tensor(lc["xb"].to(next(mb.parameters()).device), vm, 16, 0.0)[0]
-                            with torch.no_grad():
-                                _, ra = attention_rollout(ma, xo_a.unsqueeze(0), True)
-                                _, rb = attention_rollout(mb, xo_b.unsqueeze(0), True)
-                            r_e1.append(compute_stability_metrics(lc["e1_orig"], ra[0].cpu().numpy())["spearman"])
-                            r_e2.append(compute_stability_metrics(e2_map, rb[0].cpu().numpy())["spearman"])
-                st.session_state["curve_cache"] = {"lvls": [int(p * 100) for p in lvls], "e1": r_e1, "e2": r_e2}
-            if "curve_cache" in st.session_state:
-                cc = st.session_state["curve_cache"]
-                fig, ax = plt.subplots(figsize=(4.4, 2.2), facecolor="#ffffff")
-                ax.plot(cc["lvls"], cc["e1"], marker="o", color="#1f2937", linewidth=2, label="E1: Model A")
-                ax.plot(cc["lvls"], cc["e2"], marker="s", color="#991b1b", linewidth=2, label="E2: Model B")
-                ax.set_xlabel("Occluded patches (%)", fontsize=8, color="#4b5563")
-                ax.set_ylabel("Spearman ρ", fontsize=8, color="#4b5563")
-                ax.set_ylim(-0.3, 1.05); ax.grid(alpha=0.3)
-                ax.spines["top"].set_visible(False); ax.spines["right"].set_visible(False)
-                ax.legend(frameon=False, fontsize=8)
-                plt.tight_layout(pad=0.3)
-                st.pyplot(fig, use_container_width=True); plt.close(fig)
-            else:
-                st.caption("Click the button above to plot live stability decay for this image.")
+        sec_bar("Prediction Shift & Per-Image Occlusion Sweep", "Contrast prediction consistency vs. explanation stability")
+        cl, cr = st.columns([1.25, 1.0])
+        with cl:
+            with st.container(border=True):
+                pf = prob_shift_fig(lc["pra"], lc["pra_o"], lc["prb"], lc["prb_o"], lc["occ_pct"])
+                st.pyplot(pf, use_container_width=True); plt.close(pf)
+        with cr:
+            with st.container(border=True):
+                st.markdown('<p class="panel-head">Live Occlusion Curve (This Image)</p><p class="panel-sub">Sweeps 0%, 20%, 40%, 60%, 70% masking</p>', unsafe_allow_html=True)
+                if st.button("Compute Sweep Curve (~4s on CPU)", use_container_width=True):
+                    models, _ = load_both_models()
+                    ma, mb = models["model_a"]["model"], models["model_b"]["model"]
+                    lvls = [0.0, 0.2, 0.4, 0.6, 0.7]
+                    r_e1, r_e2 = [], []
+                    with st.spinner("Running 5 occlusion levels..."):
+                        for p in lvls:
+                            if p == 0.0:
+                                r_e1.append(1.0); r_e2.append(1.0)
+                            else:
+                                vm = sample_patch_masks(1, 14, (p, p), rng=np.random.default_rng(lc["seed"] + int(p * 100)))
+                                xo_a = apply_patch_mask_to_tensor(lc["xa"].to(next(ma.parameters()).device), vm, 16, 0.0)[0]
+                                xo_b = apply_patch_mask_to_tensor(lc["xb"].to(next(mb.parameters()).device), vm, 16, 0.0)[0]
+                                with torch.no_grad():
+                                    _, ra = attention_rollout(ma, xo_a.unsqueeze(0), True)
+                                    _, rb = attention_rollout(mb, xo_b.unsqueeze(0), True)
+                                r_e1.append(compute_stability_metrics(lc["e1_orig"], ra[0].cpu().numpy())["spearman"])
+                                r_e2.append(compute_stability_metrics(e2_map, rb[0].cpu().numpy())["spearman"])
+                    st.session_state["curve_cache"] = {"lvls": [int(p * 100) for p in lvls], "e1": r_e1, "e2": r_e2}
+                if "curve_cache" in st.session_state:
+                    cc = st.session_state["curve_cache"]
+                    fig, ax = plt.subplots(figsize=(4.4, 2.2), facecolor="#ffffff")
+                    ax.plot(cc["lvls"], cc["e1"], marker="o", color="#1f2937", linewidth=2, label="E1: Model A")
+                    ax.plot(cc["lvls"], cc["e2"], marker="s", color="#991b1b", linewidth=2, label="E2: Model B")
+                    ax.set_xlabel("Occluded patches (%)", fontsize=8, color="#4b5563")
+                    ax.set_ylabel("Spearman ρ", fontsize=8, color="#4b5563")
+                    ax.set_ylim(-0.3, 1.05); ax.grid(alpha=0.3)
+                    ax.spines["top"].set_visible(False); ax.spines["right"].set_visible(False)
+                    ax.legend(frameon=False, fontsize=8)
+                    plt.tight_layout(pad=0.3)
+                    st.pyplot(fig, use_container_width=True); plt.close(fig)
+                else:
+                    st.caption("Click the button above to plot live stability decay for this image.")
 
 
 # =====================================================================
