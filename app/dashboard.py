@@ -31,7 +31,7 @@ from src.ocwar import apply_patch_mask_to_tensor, apply_variance_penalty, ocwar_
 from src.rollout import attention_rollout, upsample_map
 from src.utils import CLASS_NAMES, DATA_RAW_DIR, OUTPUT_CKPT_DIR, OUTPUT_DATA_DIR, OUTPUT_RES_DIR, get_device
 
-st.set_page_config(page_title="MAE-XAI | Breast Ultrasound Explainability", layout="wide", initial_sidebar_state="expanded")
+st.set_page_config(page_title="MAE-Rollout-BUSI | Breast Ultrasound XAI", layout="wide", initial_sidebar_state="expanded")
 st.markdown(THEME_CSS, unsafe_allow_html=True)
 
 MANIFEST_CSV = OUTPUT_DATA_DIR / "busi_manifest.csv"
@@ -175,7 +175,7 @@ def export_figure_png(lc: Dict, e3_orig: np.ndarray, e3_occ: np.ndarray, lam_val
                     ax.imshow(np.ma.masked_where(mk < 0.5, mk), cmap="Reds", alpha=0.42, vmin=0, vmax=1)
             ax.set_title(t, fontsize=10, fontweight="bold", color="#111827")
             ax.set_xticks([]); ax.set_yticks([])
-    fig.suptitle(f"MAE-XAI  |  {lc['sample_id']}  |  Occlusion {lc['occ_pct']}%  |  K={lc['k_vars']}  |  λ={lam_val:.1f}",
+    fig.suptitle(f"MAE-Rollout-BUSI  |  {lc['sample_id']}  |  Occlusion {lc['occ_pct']}%  |  K={lc['k_vars']}  |  λ={lam_val:.1f}",
                  fontsize=12, fontweight="bold", color="#111827", y=0.98)
     plt.tight_layout(rect=[0, 0, 1, 0.94])
     buf = io.BytesIO()
@@ -223,8 +223,8 @@ st.markdown(
     '<div class="masthead"><div class="masthead-left">'
     '<div class="masthead-mark"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2.4">'
     '<rect x="3" y="3" width="18" height="18" rx="1.5"/><path d="M12 7v10M7 12h10"/></svg></div>'
-    '<div><p class="masthead-kicker">Explainable AI · Breast Ultrasound Study</p>'
-    '<p class="masthead-title">MAE-XAI Interactive Platform</p>'
+    '<div><p class="masthead-kicker">MAE-Rollout-BUSI · Explainable AI Study</p>'
+    '<p class="masthead-title">MAE-Rollout-BUSI</p>'
     '<p class="masthead-desc">Comparing Supervised ImageNet vs. Masked Autoencoder ViT-B/16 Explanations Under Occlusion</p>'
     f'</div></div><div>{chip}</div></div>',
     unsafe_allow_html=True,

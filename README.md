@@ -9,7 +9,7 @@ Open `http://localhost:8501`. Upload any ultrasound image immediately, or run `p
 
 ---
 
-# MAE-XAI: Robustness and Faithfulness of Vision Transformer Explanations in Breast Ultrasound
+# MAE-Rollout-BUSI: Robustness and Faithfulness of Vision Transformer Explanations in Breast Ultrasound
 
 A reproducible Explainable AI (XAI) course project evaluating whether self-supervised Masked Autoencoder (MAE) pretraining improves the stability, faithfulness, and lesion alignment of Attention Rollout explanations compared with supervised ImageNet pretraining under progressive occlusion on breast ultrasound images.
 
