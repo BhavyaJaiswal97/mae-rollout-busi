@@ -23,17 +23,21 @@ def sample_patch_masks(
     grid_size: int = 14,
     mask_ratio_range: Tuple[float, float] = (0.10, 0.30),
     rng: Optional[np.random.Generator] = None,
+    base_seed: Optional[int] = None,
 ) -> np.ndarray:
-    """Sample K boolean visibility masks of shape (K, 14, 14); True=visible, False=occluded."""
-    if rng is None:
-        rng = np.random.default_rng(42)
+    """Sample K boolean visibility masks of shape (K, 14, 14) with reproducible per-mask seeds."""
     n_patches = grid_size * grid_size
     lo, hi = mask_ratio_range
     vis = np.ones((k, n_patches), dtype=bool)
     for j in range(k):
-        ratio = lo if lo == hi else float(rng.uniform(lo, hi))
+        mask_rng = (
+            np.random.default_rng(int(base_seed) + j)
+            if base_seed is not None
+            else (rng if rng is not None else np.random.default_rng(42 + j))
+        )
+        ratio = lo if lo == hi else float(mask_rng.uniform(lo, hi))
         n_hide = max(1, min(n_patches - 1, int(round(ratio * n_patches))))
-        hide_idx = rng.choice(n_patches, size=n_hide, replace=False)
+        hide_idx = mask_rng.choice(n_patches, size=n_hide, replace=False)
         vis[j, hide_idx] = False
     return vis.reshape(k, grid_size, grid_size)
 
@@ -118,7 +122,7 @@ def ocwar_explain(
     original prediction to track prediction consistency across the K occluded variants.
     """
     device = x.device
-    rng = np.random.default_rng(seed)
+    model.eval()
 
     # 1) Original image prediction & rollout
     orig_logits, orig_map_t = attention_rollout(model, x.unsqueeze(0), normalize=normalize_variants)
@@ -128,7 +132,7 @@ def ocwar_explain(
     orig_map = orig_map_t[0].cpu().numpy().astype(np.float32)
 
     # 2) K mildly occluded variants (10-30% patch masking)
-    vis_masks = sample_patch_masks(k=k, grid_size=14, mask_ratio_range=mask_ratio_range, rng=rng)
+    vis_masks = sample_patch_masks(k=k, grid_size=14, mask_ratio_range=mask_ratio_range, base_seed=seed)
     variants = apply_patch_mask_to_tensor(x, vis_masks, patch_size=16, fill_value=fill_value)
 
     var_maps_list: List[np.ndarray] = []

@@ -9,3 +9,6 @@ outputs/checkpoints/
 outputs/explanations/*.npz
 outputs/results_smoke/
 *.phash_dists.npy
+
+checkpoints/
+results_smoke/

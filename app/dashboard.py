@@ -1,6 +1,7 @@
 """MAE-XAI Clinical Research Platform — Interactive Red & White Streamlit App."""
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import sys
@@ -32,7 +33,7 @@ from src.models import build_model
 from src.ocwar import apply_patch_mask_to_tensor, apply_variance_penalty, ocwar_explain, sample_patch_masks
 from src.attributions import compute_attribution
 from src.agreement import compute_agreement_matrices
-from src.artifact_detector import crop_borders_and_resize, score_artifact_attribution
+from src.artifact_detector import artifact_report, auto_crop_borders_and_bars, crop_borders_and_resize, score_artifact_attribution
 from src.localization_ext import evaluate_lesion_localization
 from src.mae_recon_error import compute_mae_recon_error_map
 from src.reporting import build_pdf_report, compute_all_class_attributions, compute_ece, run_batch_benchmark
@@ -40,7 +41,7 @@ from src.usf_mae import USFMAENotFoundError, load_usf_mae_model
 from src.head_analysis import run_with_head_ablation, score_all_heads
 from src.faithfulness import run_faithfulness_eval
 from src.rollout import attention_rollout, upsample_map
-from src.utils import get_device
+from src.utils import PROJECT_ROOT, get_device, set_seed
 
 st.set_page_config(page_title="MAE-Rollout XAI | BUSI & Brain MRI", layout="wide", initial_sidebar_state="expanded")
 st.markdown(THEME_CSS, unsafe_allow_html=True)
@@ -55,11 +56,23 @@ METHOD_LABELS = {
 }
 
 
-def _resolve_ckpt(ckpt_root: Path, kind: str) -> Tuple[Optional[Path], str]:
+def _file_sha256_short(path: Optional[Path]) -> str:
+    if path is None or not path.exists():
+        return "none"
+    st_info = path.stat()
+    raw = f"{path}:{st_info.st_size}:{int(st_info.st_mtime)}".encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:12]
+
+
+def _resolve_ckpt(ckpt_root: Path, kind: str, dataset_key: str = "busi") -> Tuple[Optional[Path], str]:
+    if dataset_key == "busi":
+        primary = PROJECT_ROOT / "checkpoints" / ("sup_vit_busi.pth" if kind == "model_a" else "mae_vit_busi.pth")
+        if primary.exists():
+            return primary, "full"
     full_p = ckpt_root / kind / "best.pt"
-    smoke_p = ckpt_root / f"{kind}_smoke" / "best.pt"
     if full_p.exists():
         return full_p, "full"
+    smoke_p = ckpt_root / f"{kind}_smoke" / "best.pt"
     if smoke_p.exists():
         return smoke_p, "smoke"
     return None, "pretrained"
@@ -71,14 +84,27 @@ def load_both_models(dataset_key: str, num_classes: int):
     device = get_device()
     out = {}
     for kind in ("model_a", "model_b"):
-        ckpt_p, tier = _resolve_ckpt(spec_l.ckpt_dir, kind)
-        model = build_model(kind, num_classes=num_classes, pretrained=True).to(device)
+        ckpt_p, tier = _resolve_ckpt(spec_l.ckpt_dir, kind, dataset_key=dataset_key)
+        model = build_model(kind, num_classes=num_classes, pretrained=(ckpt_p is None)).to(device)
         if ckpt_p is not None:
             ck = torch.load(ckpt_p, map_location=device, weights_only=False)
             model.load_state_dict(ck["model"], strict=True)
         model.eval()
-        out[kind] = {"model": model, "norm": model.get_norm_stats(), "tier": tier}
+        out[kind] = {
+            "model": model,
+            "norm": model.get_norm_stats(),
+            "tier": tier,
+            "ckpt_path": str(ckpt_p) if ckpt_p else "pretrained",
+            "weights_hash": _file_sha256_short(ckpt_p),
+        }
     return out, device
+
+
+def _fmt_all_probs(probs: np.ndarray, class_names) -> str:
+    txt = " · ".join(f"{c[:3]} {float(probs[i]):.2f}" for i, c in enumerate(class_names))
+    if float(probs.max()) < 0.60:
+        return f"{txt} [low confidence]"
+    return txt
 
 
 @st.cache_resource(show_spinner="Loading frozen MAE decoder...")
@@ -135,7 +161,7 @@ def image_card(
                 cb.ax.tick_params(labelsize=6.5, colors="#4b5563")
                 cb.outline.set_edgecolor("#d1d5db")
             plt.tight_layout(pad=0.1)
-            st.pyplot(fig, use_container_width=True)
+            st.pyplot(fig, width="stretch")
             plt.close(fig)
 
 
@@ -254,7 +280,9 @@ with st.sidebar:
 
 # ---------------- Masthead ----------------
 busi_root = DATA_IMG_ROOT
-tier_a, tier_b = _resolve_ckpt(SPEC.ckpt_dir, "model_a")[1], _resolve_ckpt(SPEC.ckpt_dir, "model_b")[1]
+ckpt_a_p, tier_a = _resolve_ckpt(SPEC.ckpt_dir, "model_a", dataset_key=DATASET_KEY)
+ckpt_b_p, tier_b = _resolve_ckpt(SPEC.ckpt_dir, "model_b", dataset_key=DATASET_KEY)
+w_hash = f"{_file_sha256_short(ckpt_a_p)}-{_file_sha256_short(ckpt_b_p)}"
 if tier_a == "full" and tier_b == "full":
     chip = '<span class="status-chip status-full">FULL CHECKPOINTS · GPU</span>'
 else:
@@ -271,6 +299,8 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
+if not (tier_a == "full" and tier_b == "full"):
+    st.warning("DEMO / SMOKE WEIGHTS LOADED — predictions are not meaningful. Run `python train_busi.py` on GPU (Colab T4) to save real checkpoints under `checkpoints/sup_vit_busi.pth` and `checkpoints/mae_vit_busi.pth`.")
 tabs = st.tabs(["Workbench", "Comparison & Diff", f"{SPEC.modality_label} Data Audit", "Benchmark Results"])
 
 
@@ -323,13 +353,14 @@ with tabs[0]:
                 gt_mask_up = (np.asarray(mp) > 127).astype(np.uint8)
                 has_mask = bool(gt_mask_up.any())
 
-        a1, a2, a3, a4 = st.columns([1.3, 1.3, 0.7, 1.1])
-        run_live = a1.button("Run Analysis (E1 / E2 / E3)", type="primary", use_container_width=True)
-        run_c2 = a2.button("Run C2 MAE Inpainting", use_container_width=True)
-        seed_val = int(a3.number_input("Seed", min_value=0, max_value=9999, value=42, label_visibility="collapsed"))
-        dl_slot = a4.empty()
+        a1, a2, a3, a4, a5 = st.columns([1.25, 1.15, 1.15, 0.65, 1.0])
+        run_live = a1.button("Run Analysis (E1 / E2 / E3)", type="primary", width="stretch")
+        run_c2 = a2.button("Run C2 MAE Inpainting", width="stretch")
+        crop_borders = a3.checkbox("Crop borders / artifacts", value=True, help="Automatically detect & crop dark borders and bright right/bottom scale bars.")
+        seed_val = int(a4.number_input("Seed", min_value=0, max_value=9999, value=42, label_visibility="collapsed"))
+        dl_slot = a5.empty()
 
-    cache_key = (DATASET_KEY, attr_method, input_mode, sample_id, upload_tok, occ_pct, k_vars, seed_val)
+    cache_key = (DATASET_KEY, attr_method, input_mode, sample_id, upload_tok, occ_pct, k_vars, seed_val, w_hash, bool(crop_borders))
     if run_live or "lc" not in st.session_state or st.session_state.get("lc_key") != cache_key:
         models, device = load_both_models(DATASET_KEY, NUM_CLASSES)
         ma, na = models["model_a"]["model"], models["model_a"]["norm"]
@@ -350,7 +381,22 @@ with tabs[0]:
             xb = build_transforms(224, nb[0], nb[1], False)(rgb_pil).to(device)
             gt_mask = gt_mask_up if gt_mask_up is not None else np.zeros((224, 224), dtype=np.uint8)
 
-        img_raw = raw_tensor[0].numpy()
+        img_before_crop = raw_tensor[0].numpy()
+        crop_box = (0, 224, 0, 224)
+        if crop_borders:
+            img_cropped, gt_cropped, crop_box = auto_crop_borders_and_bars(img_before_crop, mask=gt_mask, out_size=224)
+            pil_c = Image.merge("RGB", (Image.fromarray(np.clip(img_cropped * 255.0, 0, 255).round().astype(np.uint8)),) * 3)
+            raw_tensor = build_transforms(224, (0, 0, 0), (1, 1, 1), False)(pil_c)
+            xa = build_transforms(224, na[0], na[1], False)(pil_c).to(device)
+            xb = build_transforms(224, nb[0], nb[1], False)(pil_c).to(device)
+            gt_mask = gt_cropped if gt_cropped is not None else gt_mask
+            img_raw = img_cropped
+        else:
+            img_raw = img_before_crop
+
+        img_hash = hashlib.sha256(np.round(img_raw, 4).tobytes()).hexdigest()[:12]
+        set_seed(seed_val, deterministic=True)
+        ma.eval(); mb.eval()
         with st.spinner("Computing Attention Rollout & mask-aware OC-WAR..."):
             lga, e1_orig, _ = compute_attribution(ma, xa.unsqueeze(0), method=attr_method)
             lgb, e2_attr_orig, _ = compute_attribution(mb, xb.unsqueeze(0), method=attr_method)
@@ -361,7 +407,7 @@ with tabs[0]:
                 oc_orig['orig_map'] = e2_attr_orig
 
             if occ_pct > 0:
-                vm = sample_patch_masks(1, 14, (occ_pct / 100.0, occ_pct / 100.0), rng=np.random.default_rng(seed_val))
+                vm = sample_patch_masks(1, 14, (occ_pct / 100.0, occ_pct / 100.0), base_seed=seed_val)
                 xa_o = apply_patch_mask_to_tensor(xa, vm, 16, 0.0)[0]
                 xb_o = apply_patch_mask_to_tensor(xb, vm, 16, 0.0)[0]
                 img_occ = apply_patch_mask_to_tensor(raw_tensor, vm, 16, 0.38)[0][0].numpy()
@@ -381,7 +427,7 @@ with tabs[0]:
         st.session_state["lc"] = {
             "sample_id": sample_id, "split": split_name, "true_label": true_label,
             "has_mask": has_mask, "occ_pct": occ_pct, "k_vars": k_vars, "seed": seed_val,
-            "img_raw": img_raw, "img_occ": img_occ, "gt_mask": gt_mask, "vis_14": vis_14,
+            "img_raw": img_raw, "img_before_crop": img_before_crop, "crop_box": crop_box, "crop_on": bool(crop_borders), "img_hash": img_hash, "w_hash": w_hash, "img_occ": img_occ, "gt_mask": gt_mask, "vis_14": vis_14,
             "xa": xa.cpu(), "xb": xb.cpu(), "na": na, "nb": nb,
             "pra": pra, "pra_o": pra_o, "prb": prb, "prb_o": prb_o,
             "e1_orig": e1_orig, "e1_occ": e1_occ, "oc_orig": oc_orig, "oc_occ": oc_occ,
@@ -407,7 +453,7 @@ with tabs[0]:
         data=export_figure_png(lc, e3_orig, e3_occ, lam_val, cmap_choice, alpha_val, mask_style),
         file_name=f"mae_xai_{lc['sample_id'].replace('/', '_').replace(' ', '')}.png",
         mime="image/png",
-        use_container_width=True,
+        width="stretch",
     )
 
     # KPI Row
@@ -435,10 +481,22 @@ with tabs[0]:
     gt_ov = lc["gt_mask"] if (lc["has_mask"] and mask_style != "hidden") else None
     pcols = st.columns(5)
     image_card(pcols[0], "Input Scan", f"224×224 gray · {lc['true_label']}", lc["img_raw"], mask=gt_ov, mask_style=mask_style, cmap="gray")
-    image_card(pcols[1], "E1: Model A", f"Sup. ViT · {CLASS_NAMES[int(lc['pra'].argmax())]} {lc['pra'].max():.2f}", lc["img_raw"], upsample_map(lc["e1_orig"]), gt_ov, mask_style, cmap_choice, alpha_val, cbar=show_cbars)
-    image_card(pcols[2], "E2: Model B", f"MAE ViT · {CLASS_NAMES[int(lc['prb'].argmax())]} {lc['prb'].max():.2f}", lc["img_raw"], upsample_map(lc["oc_orig"]["orig_map"]), gt_ov, mask_style, cmap_choice, alpha_val, cbar=show_cbars)
+    _pa_txt = _fmt_all_probs(lc["pra"], CLASS_NAMES)
+    _pb_txt = _fmt_all_probs(lc["prb"], CLASS_NAMES)
+    image_card(pcols[1], "E1: Model A", _pa_txt, lc["img_raw"], upsample_map(lc["e1_orig"]), gt_ov, mask_style, cmap_choice, alpha_val, cbar=show_cbars)
+    image_card(pcols[2], "E2: Model B", _pb_txt, lc["img_raw"], upsample_map(lc["oc_orig"]["orig_map"]), gt_ov, mask_style, cmap_choice, alpha_val, cbar=show_cbars)
     image_card(pcols[3], "Variance V_i", f"K={lc['k_vars']} · unseen={lc['oc_orig']['n_unseen_patches']}", upsample_map(lc["oc_orig"]["var_map"]), cmap="inferno", cbar=True)
-    image_card(pcols[4], f"E3: OC-WAR", f"λ={lam_val:.1f} · S=R̄·exp(-λV)", lc["img_raw"], upsample_map(e3_orig), gt_ov, mask_style, cmap_choice, alpha_val, cbar=show_cbars)
+    image_card(pcols[4], f"E3: OC-WAR (λ={lam_val:.1f})", _pb_txt, lc["img_raw"], upsample_map(e3_orig), gt_ov, mask_style, cmap_choice, alpha_val, cbar=show_cbars)
+
+    # Problem 2: Auto-crop before/after + >30% artifact mass warning
+    _ar3 = artifact_report(upsample_map(e3_orig, 224), lc["img_raw"], flag_threshold_pct=30.0)
+    if _ar3["flagged"]:
+        st.warning(f"Artifact warning (>30%): {_ar3['combined_pct']:.1f}% of E3 attribution lies on image borders or bright markers (border {_ar3['border_pct']:.1f}%, bright {_ar3['bright_marker_pct']:.1f}%).")
+    if lc.get("crop_on") and lc.get("crop_box", (0, 224, 0, 224)) != (0, 224, 0, 224):
+        with st.expander(f"Before / after automatic border & scale-bar crop {lc['crop_box']}"):
+            bc_l, bc_r = st.columns(2)
+            image_card(bc_l, "Before Crop", "raw 224×224", lc["img_before_crop"], cmap="gray")
+            image_card(bc_r, "After Crop", f"crop box (t,b,l,r)={lc['crop_box']}", lc["img_raw"], cmap="gray")
 
     # Dynamic Click-to-Inspect Feature Explainer
     sec_bar("02 · Interactive Explanation Inspector", "Select any feature below to read live findings for this specific image")
@@ -468,7 +526,7 @@ with tabs[0]:
             d_rho = st3["spearman"] - st2["spearman"]
             verdict = "improved" if d_rho > 0.005 else ("decreased" if d_rho < -0.005 else "was unchanged")
             lt = f"Dice@20%: {l2['topk']['20pct']['dice']:.3f} → <span class='chip'>{l3['topk']['20pct']['dice']:.3f}</span>." if l3 else ""
-            st.markdown(f'<div class="explainer"><h4>E3 — OC-WAR (λ = {lam_val:.1f})</h4><p>Computes <span class="chip">S_i = R̄_i · exp(-{lam_val:.1f}·V_i)</span>. At this λ, the most unstable patch is damped to <span class="chip">{np.exp(-lam_val*vmap.max()):.2f}×</span> its mean weight. Relative to E2, Spearman stability <b>{verdict}</b> (<span class="chip">{d_rho:+.3f}</span>). {lt} Note: OC-WAR targets <i>consistency</i>, not causal faithfulness — always verify via C2 deletion/insertion.</p></div>', unsafe_allow_html=True)
+            st.markdown(f'<div class="explainer"><h4>E3 — OC-WAR (λ = {lam_val:.1f})</h4><p>Computes <span class="chip">S_i = R̄_i · exp(-{lam_val:.1f}·V_i)</span>. At this λ, the most unstable patch is damped to <span class="chip">{np.exp(-lam_val*vmap.max()):.2f}×</span> its mean weight. Relative to E2, Spearman stability <b>{verdict}</b> (<span class="chip">{d_rho:+.3f}</span>). {lt} Stability and faithfulness measure different properties and must BOTH be reported: a stable map can still be unfaithful if deleting its top patches does not drop confidence.</p></div>', unsafe_allow_html=True)
         else:
             st.markdown('<div class="explainer-charcoal"><h4>C2 — Shared Frozen MAE-Decoder Inpainting</h4><p>Replaces deleted patches with texture decoded by frozen <code>ViTMAEForPreTraining</code> instead of flat boxes. Model A’s tensor is converted from (0.5, 0.5) to ImageNet space before decoding and back afterward so both models receive identical physical fills. Caveat: surrounding tissue can partially reconstruct masked lesion cues, softening deletion drops.</p></div>', unsafe_allow_html=True)
 
@@ -500,7 +558,7 @@ with tabs[0]:
         if ares["flagged"]:
             st.warning(f"Artifact warning: {ares['combined_pct']:.1f}% of {art_model} attribution lies on borders/bright markers (> {art_thresh}%).")
 
-        if st.button("Crop borders & re-run (before vs. after)", use_container_width=True):
+        if st.button("Crop borders & re-run (before vs. after)", width="stretch"):
             try:
                 models, dev = load_both_models(DATASET_KEY, NUM_CLASSES)
                 is_a = "E1" in art_model
@@ -530,7 +588,7 @@ with tabs[0]:
     with st.container(border=True):
         fc1, fc2 = st.columns([1.2, 2.0])
         del_fill = fc1.radio("Deletion fill", ["mean", "blur"], horizontal=True)
-        run_faith = fc2.button("Run faithfulness (k=0..100%, step 5%)", use_container_width=True)
+        run_faith = fc2.button("Run faithfulness (k=0..100%, step 5%)", width="stretch")
         f_key = (st.session_state.get("lc_key"), round(lam_val, 2), del_fill)
         if run_faith:
             try:
@@ -566,17 +624,17 @@ with tabs[0]:
                 ax.spines["top"].set_visible(False); ax.spines["right"].set_visible(False)
                 ax.legend(frameon=False, fontsize=7.5)
                 plt.tight_layout(pad=0.3)
-                col.pyplot(fig, use_container_width=True); plt.close(fig)
+                col.pyplot(fig, width="stretch"); plt.close(fig)
             rows = [{"Method": nm, "Del AUC ↓": round(r["del_auc"], 4), "Del AOPC ↑": round(r["del_aopc"], 4),
                      "Ins AUC ↑": round(r["ins_auc"], 4), "Ins AOPC ↑": round(r["ins_aopc"], 4)} for nm, r in fdata.items()]
-            st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+            st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
         else:
             st.caption("Click 'Run faithfulness' to compute cached AOPC & AUC curves (reuses batched inference).")
 
     # Feature 8: MAE Reconstruction-Error Map vs. OC-WAR Variance V_i
     sec_bar("MAE Reconstruction-Error Uncertainty vs. Variance V_i", "Reconstructs masked patches at chosen occlusion % and correlates with V_i")
     with st.container(border=True):
-        if st.button("Compute MAE reconstruction-error map", use_container_width=True):
+        if st.button("Compute MAE reconstruction-error map", width="stretch"):
             if lc["occ_pct"] == 0:
                 st.warning("Set Occlusion % above 0% first so there are masked patches to reconstruct.")
             else:
@@ -616,7 +674,7 @@ with tabs[0]:
         cs1, cs2, cs3 = st.columns([1.1, 1.1, 1.4])
         cs_model = cs1.selectbox("Class-switch model", ["Model B (MAE)", "Model A (Supervised)"])
         cs_meth = cs2.selectbox("Class-conditional method", ["gradcam", "grad_rollout"])
-        if cs3.button("Generate maps for all classes", use_container_width=True):
+        if cs3.button("Generate maps for all classes", width="stretch"):
             try:
                 models, dev = load_both_models(DATASET_KEY, NUM_CLASSES)
                 mdl_cs = models["model_b" if "Model B" in cs_model else "model_a"]["model"]
@@ -651,7 +709,7 @@ with tabs[0]:
             data=build_pdf_report(lc["sample_id"], pdf_settings, pdf_rows, pdf_png),
             file_name=f"report_{lc['sample_id'].replace('/', '_').replace(' ', '')}.pdf",
             mime="application/pdf",
-            use_container_width=True,
+            width="stretch",
         )
 
     # Live C2 Comparison
@@ -711,11 +769,11 @@ with tabs[1]:
         with cl:
             with st.container(border=True):
                 pf = prob_shift_fig(lc["pra"], lc["pra_o"], lc["prb"], lc["prb_o"], lc["occ_pct"])
-                st.pyplot(pf, use_container_width=True); plt.close(pf)
+                st.pyplot(pf, width="stretch"); plt.close(pf)
         with cr:
             with st.container(border=True):
                 st.markdown('<p class="panel-head">Live Occlusion Curve (This Image)</p><p class="panel-sub">Sweeps 0%, 20%, 40%, 60%, 70% masking</p>', unsafe_allow_html=True)
-                if st.button("Compute Sweep Curve (~4s on CPU)", use_container_width=True):
+                if st.button("Compute Sweep Curve (~4s on CPU)", width="stretch"):
                     models, _ = load_both_models(DATASET_KEY, NUM_CLASSES)
                     ma, mb = models["model_a"]["model"], models["model_b"]["model"]
                     lvls = [0.0, 0.2, 0.4, 0.6, 0.7]
@@ -745,7 +803,7 @@ with tabs[1]:
                     ax.spines["top"].set_visible(False); ax.spines["right"].set_visible(False)
                     ax.legend(frameon=False, fontsize=8)
                     plt.tight_layout(pad=0.3)
-                    st.pyplot(fig, use_container_width=True); plt.close(fig)
+                    st.pyplot(fig, width="stretch"); plt.close(fig)
                 else:
                     st.caption("Click the button above to plot live stability decay for this image.")
 
@@ -753,7 +811,7 @@ with tabs[1]:
 
         sec_bar("Method Agreement Matrix (All Pairs)", "Spearman ρ · Top-20% IoU · SSIM across models & methods")
         with st.container(border=True):
-            ag_btn = st.button("Compute agreement matrix (Model A & B × 3 methods + OC-WAR)", use_container_width=True)
+            ag_btn = st.button("Compute agreement matrix (Model A & B × 3 methods + OC-WAR)", width="stretch")
             ag_key = (st.session_state.get("lc_key"), round(lam_val, 2))
             if ag_btn:
                 try:
@@ -799,7 +857,7 @@ with tabs[1]:
                     ax.set_title(ttl, fontsize=9.2, fontweight="bold", color="#111827", pad=8)
                     fig.colorbar(im, ax=ax, fraction=0.042, pad=0.03)
                     plt.tight_layout(pad=0.3)
-                    col.pyplot(fig, use_container_width=True); plt.close(fig)
+                    col.pyplot(fig, width="stretch"); plt.close(fig)
             else:
                 st.caption("Click the button above to compare every pair of methods and models.")
 
@@ -809,7 +867,7 @@ with tabs[1]:
             hc1, hc2, hc3 = st.columns([1.1, 1.0, 1.4])
             h_model_name = hc1.selectbox("Inspect model", ["Model B (MAE)", "Model A (Supervised)"])
             h_metric = hc2.radio("Concentration metric", ["entropy", "gini"], horizontal=True)
-            run_heads = hc3.button("Sweep 12×12 heads", use_container_width=True)
+            run_heads = hc3.button("Sweep 12×12 heads", width="stretch")
             h_key = (st.session_state.get("lc_key"), h_model_name, h_metric)
             if run_heads:
                 try:
@@ -834,7 +892,7 @@ with tabs[1]:
                     ax.set_title(f"12×12 {h_metric.capitalize()} Map", fontsize=9.2, fontweight="bold")
                     fig.colorbar(im, ax=ax, fraction=0.044, pad=0.03)
                     plt.tight_layout(pad=0.3)
-                    st.pyplot(fig, use_container_width=True); plt.close(fig)
+                    st.pyplot(fig, width="stretch"); plt.close(fig)
                 with th_col:
                     st.caption("Top 5 most concentrated heads (candidates for sink/artifact behavior):")
                     tcols = st.columns(5)
@@ -845,7 +903,7 @@ with tabs[1]:
                 # Head-ablation toggle
                 choices = [f"L{t['layer']}:H{t['head']}" for t in hr["top_heads"]]
                 sel_ablate = st.multiselect("Zero out (ablate) selected heads", choices, default=[])
-                if sel_ablate and st.button("Run head ablation / patching", use_container_width=True):
+                if sel_ablate and st.button("Run head ablation / patching", width="stretch"):
                     try:
                         models, dev = load_both_models(DATASET_KEY, NUM_CLASSES)
                         mdl_h = models["model_b" if "Model B" in h_model_name else "model_a"]["model"]
@@ -888,12 +946,12 @@ with tabs[2]:
         with cl:
             with st.container(border=True):
                 st.markdown('<p class="panel-head">Split × Class Counts</p>', unsafe_allow_html=True)
-                st.dataframe(pd.crosstab(df["split"], df["label_name"], margins=True), use_container_width=True)
+                st.dataframe(pd.crosstab(df["split"], df["label_name"], margins=True), width="stretch")
         with cr:
             with st.container(border=True):
                 st.markdown('<p class="panel-head">Conflicting-Label Duplicate Groups</p>', unsafe_allow_html=True)
                 conf = df[df["has_label_conflict"]].sort_values(["dup_group_id", "sample_id"])
-                st.dataframe(conf[["dup_group_id", "sample_id", "label_name", "split"]], use_container_width=True, hide_index=True, height=180)
+                st.dataframe(conf[["dup_group_id", "sample_id", "label_name", "split"]], width="stretch", hide_index=True, height=180)
 
         if busi_root is not None and df["has_nonempty_mask"].any():
             multi = df[df["num_masks"] >= 2] if (df["num_masks"] >= 2).any() else df[df["has_nonempty_mask"]].head(40)
@@ -914,6 +972,55 @@ with tabs[2]:
 # TAB 4: BENCHMARK RESULTS
 # =====================================================================
 with tabs[3]:
+    _bm_dir = (PROJECT_ROOT / "results") if (PROJECT_ROOT / "results" / "benchmark.json").exists() else (
+        (PROJECT_ROOT / "results_smoke") if (PROJECT_ROOT / "results_smoke" / "benchmark.json").exists() else None
+    )
+    if _bm_dir is not None:
+        sec_bar("Statistical Multi-Seed Benchmark (E1 / E2 / E3)", "Mean ± std, 95% bootstrap CI (1000 resamples), paired Wilcoxon tests")
+        with st.container(border=True):
+            _bm = json.loads((_bm_dir / "benchmark.json").read_text(encoding="utf-8"))
+            if _bm.get("is_smoke_test"):
+                st.warning("SMOKE-TEST BENCHMARK ONLY (results_smoke/). Run `python benchmark.py` after training real checkpoints.")
+            _brows = []
+            for mk in ("E1", "E2", "E3"):
+                sd = _bm["summary"][mk]
+                _brows.append({
+                    "Method": mk,
+                    "Spearman ρ (mean±std)": f"{sd['spearman']['mean']:.3f} ± {sd['spearman']['std']:.3f}",
+                    "Spearman 95% CI": f"[{sd['spearman']['ci_lo']:.3f}, {sd['spearman']['ci_hi']:.3f}]",
+                    "T20 Overlap": f"{sd['topk_recall']['mean']:.3f} ± {sd['topk_recall']['std']:.3f}",
+                    "Artifact %": f"{sd['artifact_pct']['mean']:.1f}%",
+                    "Del AUC ↓": f"{sd['del_auc']['mean']:.3f}" if np.isfinite(sd['del_auc']['mean']) else "N/A",
+                    "Del AOPC ↑": f"{sd['del_aopc']['mean']:.3f}" if np.isfinite(sd['del_aopc']['mean']) else "N/A",
+                })
+            st.dataframe(pd.DataFrame(_brows), width="stretch", hide_index=True)
+            _crows = []
+            for cname, cd in _bm["comparisons"].items():
+                for mname in ("spearman", "topk_recall"):
+                    d = cd[mname]
+                    _crows.append({
+                        "Comparison": cname, "Metric": mname,
+                        "Mean Diff [95% CI]": f"{d['diff_ci']['estimate']:+.3f} [{d['diff_ci']['ci_lo']:+.3f}, {d['diff_ci']['ci_hi']:+.3f}]",
+                        "Wilcoxon p": f"{d['wilcoxon']['p_value']:.4f}",
+                        "Verdict": d["verdict"],
+                    })
+            st.dataframe(pd.DataFrame(_crows), width="stretch", hide_index=True)
+            _bcsv = _bm_dir / "benchmark.csv"
+            if _bcsv.exists():
+                _bdf = pd.read_csv(_bcsv)
+                bp1, bp2 = st.columns(2)
+                for col, mcol, ttl in [(bp1, "spearman", "Stability Distribution (Spearman ρ)"), (bp2, "topk_recall", "Top-20% Overlap Distribution (T20)")]:
+                    fig, ax = plt.subplots(figsize=(4.8, 2.8), facecolor="#ffffff")
+                    groups = [_bdf.loc[_bdf["method"] == m, mcol].dropna().to_numpy() for m in ("E1", "E2", "E3")]
+                    ax.boxplot(groups, tick_labels=["E1", "E2", "E3"], patch_artist=True,
+                               boxprops=dict(facecolor="#fef2f2", edgecolor="#991b1b"),
+                               medianprops=dict(color="#111827", linewidth=2))
+                    ax.set_title(ttl, fontsize=9.2, fontweight="bold")
+                    ax.grid(axis="y", alpha=0.3)
+                    plt.tight_layout(pad=0.3)
+                    col.pyplot(fig, width="stretch"); plt.close(fig)
+    else:
+        st.info("No `results/benchmark.json` found yet. Run `python benchmark.py` after training real checkpoints.")
     opts = []
     if (REAL_RES_DIR / "summary.json").exists():
         opts.append(("Full Test Results (outputs/results)", REAL_RES_DIR))
@@ -941,7 +1048,7 @@ with tabs[3]:
             fp = fdir / fn
             if fp.exists():
                 with st.container(border=True):
-                    st.image(str(fp), caption=cap, use_container_width=True)
+                    st.image(str(fp), caption=cap, width="stretch")
 
         sec_bar("C2 Faithfulness AUCs & Fill Rankings", "Lower deletion AUC & higher insertion AUC are better")
         for fill, fdict in s["faithfulness_c2"].items():
@@ -949,13 +1056,13 @@ with tabs[3]:
                 st.markdown(f"**Fill: `{fill}`** · Del ranking: `{' > '.join(fdict['ranking_del_lower_better'])}`")
                 rows = [{"Method": METHOD_LABELS.get(m, m), "Del AUC ↓ [95% CI]": fmt_ci(fdict["aucs"][m]["deletion_auc"]),
                          "Ins AUC ↑ [95% CI]": fmt_ci(fdict["aucs"][m]["insertion_auc"])} for m in fdict["aucs"]]
-                st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+                st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
 
         sec_bar("Paired Wilcoxon Signed-Rank Tests", "Two-sided paired comparisons")
         with st.container(border=True):
             wrows = [{"Metric": mk, "Comparison": ck, "N": cv["n"], "Mean Diff": round(cv["mean_diff"], 4), "p-value": round(cv["p_value"], 4)}
                      for mk, comps in s["wilcoxon"].items() for ck, cv in comps.items()]
-            st.dataframe(pd.DataFrame(wrows), use_container_width=True, hide_index=True)
+            st.dataframe(pd.DataFrame(wrows), width="stretch", hide_index=True)
 
     sec_bar("Calibration (ECE) & Batch Test Benchmark", "Evaluate all methods across test split with CSV export")
     with st.container(border=True):
@@ -964,7 +1071,7 @@ with tabs[3]:
         else:
             bc1, bc2 = st.columns([1.2, 2.0])
             b_limit = bc1.number_input("Max test images (CPU-friendly)", min_value=2, max_value=500, value=6)
-            if bc2.button("Run batch benchmark + ECE", use_container_width=True):
+            if bc2.button("Run batch benchmark + ECE", width="stretch"):
                 try:
                     models, dev = load_both_models(DATASET_KEY, NUM_CLASSES)
                     ma_b, na_b = models["model_a"]["model"], models["model_a"]["norm"]
@@ -993,12 +1100,12 @@ with tabs[3]:
                 em1.metric("Model A ECE ↓", f"{bc['ece_a']:.4f}")
                 em2.metric("Model B ECE ↓", f"{bc['ece_b']:.4f}")
                 em3.metric("Test images evaluated", str(bc["n"]))
-                st.dataframe(bc["summary"], use_container_width=True, hide_index=True)
+                st.dataframe(bc["summary"], width="stretch", hide_index=True)
                 st.download_button(
                     "Export Batch Results CSV",
                     data=bc["per_image"].to_csv(index=False).encode("utf-8"),
                     file_name=f"{DATASET_KEY}_batch_benchmark.csv",
                     mime="text/csv",
-                    use_container_width=True,
+                    width="stretch",
                 )
 

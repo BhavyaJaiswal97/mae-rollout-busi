@@ -104,3 +104,95 @@ def verify_artifact_unit() -> None:
     cropped = crop_borders_and_resize(img, border_frac=0.10, out_size=224)
     assert cropped.shape == (224, 224)
     print("[OK] Feature 5 artifact-detector unit checks passed.")
+
+
+def detect_crop_box(
+    img_gray_01: np.ndarray,
+    max_crop_frac: float = 0.18,
+    dark_mean_thr: float = 0.06,
+    bright_mean_thr: float = 0.78,
+    bright_std_thr: float = 0.10,
+    bright_px_frac_thr: float = 0.35,
+) -> Tuple[int, int, int, int]:
+    """Detect (top, bottom, left, right) crop bounds stripping dark borders & bright scale bars."""
+    img = np.asarray(img_gray_01, dtype=np.float32)
+    h, w = img.shape
+    max_h = max(1, int(round(max_crop_frac * h)))
+    max_w = max(1, int(round(max_crop_frac * w)))
+
+    def _is_artifact_line(line: np.ndarray) -> bool:
+        m = float(line.mean())
+        s = float(line.std())
+        bf = float((line >= 0.90).mean())
+        # Dark uniform edge OR near-constant bright bar OR scale bar dotted with bright ticks
+        if m <= dark_mean_thr and s <= 0.08:
+            return True
+        if m >= bright_mean_thr and s <= bright_std_thr:
+            return True
+        if bf >= bright_px_frac_thr:
+            return True
+        return False
+
+    top = 0
+    while top < max_h and _is_artifact_line(img[top, :]):
+        top += 1
+    bot = h
+    while (h - bot) < max_h and _is_artifact_line(img[bot - 1, :]):
+        bot -= 1
+    left = 0
+    while left < max_w and _is_artifact_line(img[top:bot, left]):
+        left += 1
+    right = w
+    while (w - right) < max_w and _is_artifact_line(img[top:bot, right - 1]):
+        right -= 1
+
+    # Always strip a safety 2px scanner frame if nothing triggered? No—leave clean scans untouched.
+    if bot - top < h // 2 or right - left < w // 2:
+        return 0, h, 0, w
+    return top, bot, left, right
+
+
+def auto_crop_borders_and_bars(
+    img_gray_01: np.ndarray,
+    mask: np.ndarray | None = None,
+    out_size: int = 224,
+    max_crop_frac: float = 0.18,
+    min_trim_px: int = 0,
+) -> Tuple[np.ndarray, np.ndarray | None, Tuple[int, int, int, int]]:
+    """Crop detected dark borders & bright scale bars identically on image and optional mask, resizing to out_size."""
+    img = np.asarray(img_gray_01, dtype=np.float32)
+    h, w = img.shape
+    t, b, l, r = detect_crop_box(img, max_crop_frac=max_crop_frac)
+    if min_trim_px > 0:
+        t = max(t, min_trim_px)
+        b = min(b, h - min_trim_px)
+        l = max(l, min_trim_px)
+        r = min(r, w - min_trim_px)
+    cropped = img[t:b, l:r]
+    img_out = np.clip(cv2.resize(cropped, (out_size, out_size), interpolation=cv2.INTER_CUBIC), 0.0, 1.0).astype(np.float32)
+
+    mask_out = None
+    if mask is not None:
+        ma = np.asarray(mask, dtype=np.uint8)
+        if ma.shape != (h, w):
+            ma = cv2.resize(ma, (w, h), interpolation=cv2.INTER_NEAREST)
+        mc = ma[t:b, l:r]
+        mask_out = cv2.resize(mc, (out_size, out_size), interpolation=cv2.INTER_NEAREST).astype(np.uint8)
+    return img_out, mask_out, (t, b, l, r)
+
+
+def artifact_report(
+    heatmap_224: np.ndarray,
+    img_gray_01: np.ndarray,
+    border_frac: float = 0.08,
+    bright_thresh: float = 0.90,
+    flag_threshold_pct: float = 30.0,
+) -> Dict:
+    """Wrapper matching metrics.artifact_report contract; flags when artifact mass > 30%."""
+    return score_artifact_attribution(
+        heatmap_224=heatmap_224,
+        img_gray_01=img_gray_01,
+        border_frac=border_frac,
+        bright_thresh=bright_thresh,
+        flag_threshold_pct=flag_threshold_pct,
+    )
