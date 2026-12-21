@@ -11,6 +11,8 @@ import torch
 from sklearn.metrics import accuracy_score, f1_score, roc_auc_score
 
 from src.data_prep import find_busi_root
+from src.data_prep_brain import find_brain_image_root
+from src.dataset_registry import get_class_names, get_dataset_spec
 from src.dataset import BUSIDataset, build_transforms
 from src.error_detector import evaluate_error_detection, topk_instability_score
 from src.mae_inpainter import MAEInpainter
@@ -48,8 +50,8 @@ OCC_LEVELS = [0.20, 0.40, 0.60, 0.70]
 THRESHOLDS = (0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9)
 
 
-def load_trained_model(kind: str, ckpt_path: Optional[Path], device: torch.device, allow_pretrained: bool = False):
-    model = build_model(kind, num_classes=3, pretrained=True).to(device)
+def load_trained_model(kind: str, ckpt_path: Optional[Path], device: torch.device, allow_pretrained: bool = False, num_classes: int = 3):
+    model = build_model(kind, num_classes=num_classes, pretrained=True).to(device)
     if ckpt_path is not None and ckpt_path.exists():
         ck = torch.load(ckpt_path, map_location=device, weights_only=False)
         model.load_state_dict(ck["model"], strict=True)
@@ -64,7 +66,7 @@ def load_trained_model(kind: str, ckpt_path: Optional[Path], device: torch.devic
     return model
 
 
-def bootstrap_cls_cis(y_true: np.ndarray, y_prob: np.ndarray, n_boot: int, seed: int) -> Dict:
+def bootstrap_cls_cis(y_true: np.ndarray, y_prob: np.ndarray, n_boot: int, seed: int, num_classes: int = 3) -> Dict:
     rng = np.random.default_rng(seed)
     n = len(y_true)
     accs, f1s, aucs = [], [], []
@@ -73,8 +75,8 @@ def bootstrap_cls_cis(y_true: np.ndarray, y_prob: np.ndarray, n_boot: int, seed:
         yt, yp = y_true[idx], y_prob[idx]
         accs.append(float(accuracy_score(yt, yp.argmax(1))))
         f1s.append(float(f1_score(yt, yp.argmax(1), average="macro", zero_division=0)))
-        if len(np.unique(yt)) == 3:
-            aucs.append(float(roc_auc_score(yt, yp, multi_class="ovr", average="macro", labels=[0, 1, 2])))
+        if len(np.unique(yt)) == num_classes:
+            aucs.append(float(roc_auc_score(yt, yp, multi_class="ovr", average="macro", labels=list(range(num_classes)))))
     def _pack(vals):
         a = np.asarray(vals, dtype=np.float64)
         return {"ci_lo": float(np.percentile(a, 2.5)), "ci_hi": float(np.percentile(a, 97.5))} if len(a) else {"ci_lo": float("nan"), "ci_hi": float("nan")}
@@ -83,8 +85,9 @@ def bootstrap_cls_cis(y_true: np.ndarray, y_prob: np.ndarray, n_boot: int, seed:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--ckpt-a", type=Path, default=OUTPUT_CKPT_DIR / "model_a" / "best.pt")
-    parser.add_argument("--ckpt-b", type=Path, default=OUTPUT_CKPT_DIR / "model_b" / "best.pt")
+    parser.add_argument("--dataset", choices=["busi", "brain_mri"], default="busi")
+    parser.add_argument("--ckpt-a", type=Path, default=None)
+    parser.add_argument("--ckpt-b", type=Path, default=None)
     parser.add_argument("--out-dir", type=Path, default=None)
     parser.add_argument("--k-val", type=int, default=5)
     parser.add_argument("--k-test", type=int, default=10)
@@ -97,25 +100,32 @@ def main() -> None:
 
     set_seed(args.seed)
     device = get_device()
-    out_dir = args.out_dir or (OUTPUT_RES_DIR.parent / "results_smoke" if args.smoke_test else OUTPUT_RES_DIR)
+    spec = get_dataset_spec(args.dataset)
+    out_dir = args.out_dir or (spec.smoke_results_dir if args.smoke_test else spec.results_dir)
     fig_dir = out_dir / "figures"
     fig_dir.mkdir(parents=True, exist_ok=True)
 
     if args.smoke_test:
-        args.ckpt_a = OUTPUT_CKPT_DIR / "model_a_smoke" / "best.pt"
-        args.ckpt_b = OUTPUT_CKPT_DIR / "model_b_smoke" / "best.pt"
+        args.ckpt_a = args.ckpt_a or (spec.ckpt_dir / "model_a_smoke" / "best.pt")
+        args.ckpt_b = args.ckpt_b or (spec.ckpt_dir / "model_b_smoke" / "best.pt")
         args.k_val, args.k_test, args.n_faith_steps, args.n_boot = 3, 3, 4, 100
+    else:
+        args.ckpt_a = args.ckpt_a or (spec.ckpt_dir / "model_a" / "best.pt")
+        args.ckpt_b = args.ckpt_b or (spec.ckpt_dir / "model_b" / "best.pt")
 
-    df = pd.read_csv(OUTPUT_DATA_DIR / "busi_manifest.csv")
-    busi_root = find_busi_root(DATA_RAW_DIR)
+    df = pd.read_csv(spec.manifest_csv)
+    class_names = get_class_names(spec, df)
+    num_classes = len(class_names)
+    busi_root = find_busi_root(spec.raw_dir) if args.dataset == "busi" else find_brain_image_root(spec.raw_dir)
+    assert busi_root is not None, f"Images missing under {spec.raw_dir}"
     val_df = df[df["split"] == "val"].reset_index(drop=True)
     test_df = df[df["split"] == "test"].reset_index(drop=True)
     if args.smoke_test:
         val_df = pd.concat([val_df[val_df["has_nonempty_mask"]].head(3), val_df[~val_df["has_nonempty_mask"]].head(1)]).reset_index(drop=True)
         test_df = pd.concat([test_df[test_df["has_nonempty_mask"]].head(4), test_df[~test_df["has_nonempty_mask"]].head(2)]).reset_index(drop=True)
 
-    model_a = load_trained_model("model_a", args.ckpt_a, device, allow_pretrained=args.smoke_test)
-    model_b = load_trained_model("model_b", args.ckpt_b, device, allow_pretrained=args.smoke_test)
+    model_a = load_trained_model("model_a", args.ckpt_a, device, allow_pretrained=args.smoke_test, num_classes=num_classes)
+    model_b = load_trained_model("model_b", args.ckpt_b, device, allow_pretrained=args.smoke_test, num_classes=num_classes)
     mean_a, std_a = model_a.get_norm_stats()
     mean_b, std_b = model_b.get_norm_stats()
 
@@ -145,9 +155,13 @@ def main() -> None:
                 loc = compute_localization_metrics(upsample_map(sm, 224), gt, topk_fracs=(0.20,), thresholds=(0.5,))
                 val_dice_by_lam[str(l)].append(loc["topk"]["20pct"]["dice"])
 
-    val_lam_table = {k: float(np.mean(v)) for k, v in val_dice_by_lam.items()}
-    best_lam = float(max(val_lam_table.keys(), key=lambda k: val_lam_table[k]))
-    print(f"Val Dice@20% by lambda: {val_lam_table} -> selected lambda={best_lam}")
+    val_lam_table = {k: float(np.mean(v)) for k, v in val_dice_by_lam.items() if len(v) > 0}
+    if val_lam_table:
+        best_lam = float(max(val_lam_table.keys(), key=lambda k: val_lam_table[k]))
+        print(f"Val Dice@20% by lambda: {val_lam_table} -> selected lambda={best_lam}")
+    else:
+        best_lam = 0.5
+        print("[INFO] No non-empty val masks found; using default lambda=0.5.")
 
     # ------------------------------------------------------------------
     # Stage B: Test predictions, maps, stability, localization, C2, C3
@@ -276,8 +290,8 @@ def main() -> None:
 
     # Summarize with bootstrap 95% CIs
     cls_summary = {
-        "model_a": {**compute_classification_metrics(y_true, probs_a_arr), **bootstrap_cls_cis(y_true, probs_a_arr, args.n_boot, args.seed)},
-        "model_b": {**compute_classification_metrics(y_true, probs_b_arr), **bootstrap_cls_cis(y_true, probs_b_arr, args.n_boot, args.seed)},
+        "model_a": {**compute_classification_metrics(y_true, probs_a_arr, num_classes=num_classes), **bootstrap_cls_cis(y_true, probs_a_arr, args.n_boot, args.seed, num_classes=num_classes)},
+        "model_b": {**compute_classification_metrics(y_true, probs_b_arr, num_classes=num_classes), **bootstrap_cls_cis(y_true, probs_b_arr, args.n_boot, args.seed, num_classes=num_classes)},
     }
     stab_summary = {
         m: {tag: {sk: bootstrap_ci(vals, n_boot=args.n_boot, seed=args.seed) for sk, vals in sd.items()}
@@ -338,6 +352,8 @@ def main() -> None:
     )
 
     summary = {
+        "dataset": args.dataset,
+        "class_names": class_names,
         "is_smoke_test": bool(args.smoke_test),
         "val_lambda_table": val_lam_table,
         "selected_lambda": best_lam,
@@ -354,7 +370,8 @@ def main() -> None:
     save_json(summary, out_dir / "summary.json")
 
     plot_progressive_occlusion(stab_summary, OCC_LEVELS, fig_dir / "fig_progressive_occlusion.png")
-    plot_localization_curves(loc_summary, fig_dir / "fig_localization_curves.png")
+    if has_mask.sum() > 0:
+        plot_localization_curves(loc_summary, fig_dir / "fig_localization_curves.png")
     plot_deletion_insertion_c2(faith_summary, fills, fig_dir / "fig_deletion_insertion_c2.png")
     plot_qualitative_grid(qual_items, fig_dir / "fig_qualitative_grid.png")
     plot_c3_error_roc(c3_summary, fig_dir / "fig_c3_error_roc.png")

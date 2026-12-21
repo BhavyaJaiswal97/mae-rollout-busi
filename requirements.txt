@@ -11,3 +11,4 @@ opencv-python-headless>=4.8
 imagehash>=4.3
 kagglehub>=0.2
 streamlit>=1.32
+h5py>=3.8

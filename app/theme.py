@@ -150,8 +150,8 @@ div[data-testid="stVerticalBlockBorderWrapper"] {
 }
 .kpi-k {
     font-family: 'IBM Plex Mono', monospace;
-    font-size: 0.66rem;
-    text-transform: uppercase;
+    font-size: 0.67rem;
+    text-transform: none;
     letter-spacing: 0.07em;
     color: var(--ink-subtle);
     font-weight: 600;

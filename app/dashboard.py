@@ -22,6 +22,8 @@ if str(ROOT) not in sys.path:
 
 from app.theme import THEME_CSS
 from src.data_prep import find_busi_root, load_merged_mask
+from src.data_prep_brain import find_brain_image_root
+from src.dataset_registry import get_class_names, get_dataset_spec
 from src.dataset import BUSIDataset, build_transforms
 from src.error_detector import topk_instability_score
 from src.mae_inpainter import MAEInpainter
@@ -29,14 +31,12 @@ from src.metrics import compute_localization_metrics, compute_stability_metrics,
 from src.models import build_model
 from src.ocwar import apply_patch_mask_to_tensor, apply_variance_penalty, ocwar_explain, sample_patch_masks
 from src.rollout import attention_rollout, upsample_map
-from src.utils import CLASS_NAMES, DATA_RAW_DIR, OUTPUT_CKPT_DIR, OUTPUT_DATA_DIR, OUTPUT_RES_DIR, get_device
+from src.utils import get_device
 
-st.set_page_config(page_title="MAE-Rollout-BUSI | Breast Ultrasound XAI", layout="wide", initial_sidebar_state="expanded")
+st.set_page_config(page_title="MAE-Rollout XAI | BUSI & Brain MRI", layout="wide", initial_sidebar_state="expanded")
 st.markdown(THEME_CSS, unsafe_allow_html=True)
 
-MANIFEST_CSV = OUTPUT_DATA_DIR / "busi_manifest.csv"
-SMOKE_RES_DIR = OUTPUT_RES_DIR.parent / "results_smoke"
-REAL_RES_DIR = OUTPUT_RES_DIR
+# Active dataset resolved inside sidebar switcher below
 METHOD_LABELS = {
     "E1_model_a_rollout": "E1: Model A (Sup.) Rollout",
     "E2_model_b_rollout": "E2: Model B (MAE) Rollout",
@@ -46,9 +46,9 @@ METHOD_LABELS = {
 }
 
 
-def _resolve_ckpt(kind: str) -> Tuple[Optional[Path], str]:
-    full_p = OUTPUT_CKPT_DIR / kind / "best.pt"
-    smoke_p = OUTPUT_CKPT_DIR / f"{kind}_smoke" / "best.pt"
+def _resolve_ckpt(ckpt_root: Path, kind: str) -> Tuple[Optional[Path], str]:
+    full_p = ckpt_root / kind / "best.pt"
+    smoke_p = ckpt_root / f"{kind}_smoke" / "best.pt"
     if full_p.exists():
         return full_p, "full"
     if smoke_p.exists():
@@ -57,12 +57,13 @@ def _resolve_ckpt(kind: str) -> Tuple[Optional[Path], str]:
 
 
 @st.cache_resource(show_spinner="Loading ViT-B/16 models...")
-def load_both_models():
+def load_both_models(dataset_key: str, num_classes: int):
+    spec_l = get_dataset_spec(dataset_key)
     device = get_device()
     out = {}
     for kind in ("model_a", "model_b"):
-        ckpt_p, tier = _resolve_ckpt(kind)
-        model = build_model(kind, num_classes=3, pretrained=True).to(device)
+        ckpt_p, tier = _resolve_ckpt(spec_l.ckpt_dir, kind)
+        model = build_model(kind, num_classes=num_classes, pretrained=True).to(device)
         if ckpt_p is not None:
             ck = torch.load(ckpt_p, map_location=device, weights_only=False)
             model.load_state_dict(ck["model"], strict=True)
@@ -196,6 +197,21 @@ def fmt_ci(d: dict) -> str:
 
 # ---------------- Sidebar ----------------
 with st.sidebar:
+    st.markdown("### Dataset / Modality")
+    ds_label = st.radio(
+        "Active modality",
+        ["BUSI (Breast Ultrasound)", "Brain MRI (Tumor)"],
+        index=0,
+        label_visibility="collapsed",
+    )
+    DATASET_KEY = "busi" if ds_label.startswith("BUSI") else "brain_mri"
+    SPEC = get_dataset_spec(DATASET_KEY)
+    MANIFEST_CSV = SPEC.manifest_csv
+    REAL_RES_DIR = SPEC.results_dir
+    SMOKE_RES_DIR = SPEC.smoke_results_dir
+    CLASS_NAMES = get_class_names(SPEC)
+    NUM_CLASSES = len(CLASS_NAMES)
+    DATA_IMG_ROOT = find_busi_root(SPEC.raw_dir) if DATASET_KEY == "busi" else find_brain_image_root(SPEC.raw_dir)
     st.markdown("### Display Controls")
     cmap_choice = st.selectbox("Attribution colormap", ["turbo", "inferno", "viridis", "magma"], index=0)
     alpha_val = st.slider("Heatmap opacity", 0.15, 0.85, 0.46, step=0.05)
@@ -212,8 +228,8 @@ with st.sidebar:
 
 
 # ---------------- Masthead ----------------
-busi_root = find_busi_root(DATA_RAW_DIR)
-tier_a, tier_b = _resolve_ckpt("model_a")[1], _resolve_ckpt("model_b")[1]
+busi_root = DATA_IMG_ROOT
+tier_a, tier_b = _resolve_ckpt(SPEC.ckpt_dir, "model_a")[1], _resolve_ckpt(SPEC.ckpt_dir, "model_b")[1]
 if tier_a == "full" and tier_b == "full":
     chip = '<span class="status-chip status-full">FULL CHECKPOINTS · GPU</span>'
 else:
@@ -223,14 +239,14 @@ st.markdown(
     '<div class="masthead"><div class="masthead-left">'
     '<div class="masthead-mark"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2.4">'
     '<rect x="3" y="3" width="18" height="18" rx="1.5"/><path d="M12 7v10M7 12h10"/></svg></div>'
-    '<div><p class="masthead-kicker">MAE-Rollout-BUSI · Explainable AI Study</p>'
-    '<p class="masthead-title">MAE-Rollout-BUSI</p>'
-    '<p class="masthead-desc">Comparing Supervised ImageNet vs. Masked Autoencoder ViT-B/16 Explanations Under Occlusion</p>'
+    '<div><p class="masthead-kicker">Explainable AI · Dual-Modality Study</p>'
+    f'<p class="masthead-title">MAE-Rollout · {SPEC.modality_label}</p>'
+    '<p class="masthead-desc">Supervised ImageNet vs. Masked Autoencoder ViT-B/16 Explanations Under Occlusion (BUSI &amp; Brain MRI)</p>'
     f'</div></div><div>{chip}</div></div>',
     unsafe_allow_html=True,
 )
 
-tabs = st.tabs(["Workbench", "Comparison & Diff", "BUSI Data Audit", "Benchmark Results"])
+tabs = st.tabs(["Workbench", "Comparison & Diff", f"{SPEC.modality_label} Data Audit", "Benchmark Results"])
 
 
 # =====================================================================
@@ -239,21 +255,24 @@ tabs = st.tabs(["Workbench", "Comparison & Diff", "BUSI Data Audit", "Benchmark 
 with tabs[0]:
     with st.container(border=True):
         c_src, c_main = st.columns([1.15, 2.85])
-        input_mode = c_src.radio("Image Source", ["BUSI Dataset (val/test)", "Upload Image"], index=(0 if (MANIFEST_CSV.exists() and busi_root is not None) else 1), horizontal=True)
+        ds_src_opt = f"{SPEC.modality_label} (val/test)"
+        input_mode = c_src.radio("Image Source", [ds_src_opt, "Upload Image"], index=(0 if (MANIFEST_CSV.exists() and busi_root is not None) else 1), horizontal=True)
 
         raw_pil = None; gt_mask_up = None; upload_tok = None
         row_df = None; split_name = "upload"; true_label = "unknown"; has_mask = False; sample_id = ""
 
-        if input_mode == "BUSI Dataset (val/test)":
+        if input_mode == ds_src_opt:
             if not MANIFEST_CSV.exists() or busi_root is None:
-                st.error("BUSI manifest or raw images missing. Choose 'Upload Image' or run `run_data_prep.py`.")
+                prep_cmd = "python run_data_prep.py" if DATASET_KEY == "busi" else "python run_brain_prep.py --zip /path/to/brain_mri.zip"
+                st.info(f"{SPEC.display_name} dataset not prepared yet. Switch to Upload Image or run `{prep_cmd}`.")
                 st.stop()
             df_all = pd.read_csv(MANIFEST_CSV)
             eval_df = df_all[df_all["split"].isin(["val", "test"])].reset_index(drop=True)
             with c_main:
                 f1, f2, f3, f4 = st.columns([1.0, 1.8, 0.9, 0.8])
-                flt = f1.selectbox("Class filter", ["lesion", "benign", "malignant", "normal"])
-                pool = eval_df[eval_df["has_nonempty_mask"]] if flt == "lesion" else eval_df[eval_df["label_name"] == flt]
+                flt_opts = (["with mask"] if eval_df["has_nonempty_mask"].any() else []) + CLASS_NAMES
+                flt = f1.selectbox("Class filter", flt_opts)
+                pool = eval_df[eval_df["has_nonempty_mask"]] if flt == "with mask" else eval_df[eval_df["label_name"] == flt]
                 sample_id = f2.selectbox("Image sample", pool["sample_id"].tolist())
                 occ_pct = f3.slider("Occlusion %", 0, 70, 40, step=10)
                 k_vars = f4.slider("OC-WAR K", 3, 8, 5, step=1)
@@ -285,13 +304,13 @@ with tabs[0]:
         seed_val = int(a3.number_input("Seed", min_value=0, max_value=9999, value=42, label_visibility="collapsed"))
         dl_slot = a4.empty()
 
-    cache_key = (input_mode, sample_id, upload_tok, occ_pct, k_vars, seed_val)
+    cache_key = (DATASET_KEY, input_mode, sample_id, upload_tok, occ_pct, k_vars, seed_val)
     if run_live or "lc" not in st.session_state or st.session_state.get("lc_key") != cache_key:
-        models, device = load_both_models()
+        models, device = load_both_models(DATASET_KEY, NUM_CLASSES)
         ma, na = models["model_a"]["model"], models["model_a"]["norm"]
         mb, nb = models["model_b"]["model"], models["model_b"]["norm"]
 
-        if input_mode == "BUSI Dataset (val/test)":
+        if input_mode == ds_src_opt:
             raw_it = BUSIDataset(row_df, busi_root, transform=build_transforms(224, (0, 0, 0), (1, 1, 1), False),
                                  return_mask=True, split_name=split_name)[0]
             xa = BUSIDataset(row_df, busi_root, transform=build_transforms(224, na[0], na[1], False),
@@ -460,7 +479,7 @@ with tabs[0]:
 # TAB 2: COMPARISON & DIFF
 # =====================================================================
 with tabs[1]:
-    if "lc" not in st.session_state:
+    if "lc" not in st.session_state or st.session_state.get("lc_key", (None,))[0] != DATASET_KEY:
         st.info("Load or upload an ultrasound image in the Workbench tab first.")
     else:
         lc = st.session_state["lc"]
@@ -487,7 +506,7 @@ with tabs[1]:
             with st.container(border=True):
                 st.markdown('<p class="panel-head">Live Occlusion Curve (This Image)</p><p class="panel-sub">Sweeps 0%, 20%, 40%, 60%, 70% masking</p>', unsafe_allow_html=True)
                 if st.button("Compute Sweep Curve (~4s on CPU)", use_container_width=True):
-                    models, _ = load_both_models()
+                    models, _ = load_both_models(DATASET_KEY, NUM_CLASSES)
                     ma, mb = models["model_a"]["model"], models["model_b"]["model"]
                     lvls = [0.0, 0.2, 0.4, 0.6, 0.7]
                     r_e1, r_e2 = [], []
@@ -526,11 +545,12 @@ with tabs[1]:
 # =====================================================================
 with tabs[2]:
     if not MANIFEST_CSV.exists():
-        st.info("Run `python run_data_prep.py` first.")
+        cmd = "python run_data_prep.py" if DATASET_KEY == "busi" else "python run_brain_prep.py --zip /path/to/brain_mri.zip"
+        st.info(f"{SPEC.display_name} manifest not built yet. Run `{cmd}`.")
     else:
         df = pd.read_csv(MANIFEST_CSV)
         kc = st.columns(4)
-        kc[0].markdown(kpi_html("Total Images", str(len(df)), "benign 437 · mal 210 · norm 133", "#1f2937"), unsafe_allow_html=True)
+        kc[0].markdown(kpi_html("Total Images", str(len(df)), " · ".join(f"{c} {int((df['label_name']==c).sum())}" for c in CLASS_NAMES), "#1f2937"), unsafe_allow_html=True)
         kc[1].markdown(kpi_html("Unique Dup Groups", str(int(df["dup_group_id"].nunique())), "sha256 + pHash ≤ 6", "#4b5563"), unsafe_allow_html=True)
         kc[2].markdown(kpi_html("Multi-Mask Merged", str(int((df["num_masks"] >= 2).sum())), "union of _mask / _1 / _2", "#991b1b"), unsafe_allow_html=True)
         kc[3].markdown(kpi_html("Label Conflicts", str(int(df.loc[df["has_label_conflict"], "dup_group_id"].nunique())), f"{int(df['has_label_conflict'].sum())} flagged images", "#b91c1c"), unsafe_allow_html=True)
@@ -547,10 +567,10 @@ with tabs[2]:
                 conf = df[df["has_label_conflict"]].sort_values(["dup_group_id", "sample_id"])
                 st.dataframe(conf[["dup_group_id", "sample_id", "label_name", "split"]], use_container_width=True, hide_index=True, height=180)
 
-        if busi_root is not None:
-            sec_bar("Multi-Mask Union Verification", "17 BUSI images contain 2–3 separate lesion masks")
+        if busi_root is not None and df["has_nonempty_mask"].any():
+            multi = df[df["num_masks"] >= 2] if (df["num_masks"] >= 2).any() else df[df["has_nonempty_mask"]].head(40)
+            sec_bar("Mask Overlay Verification", f"{int(df['has_nonempty_mask'].sum())} images include segmentation masks")
             with st.container(border=True):
-                multi = df[df["num_masks"] >= 2]
                 mpick = st.selectbox("Select multi-mask image", multi["sample_id"].tolist())
                 mrow = multi[multi["sample_id"] == mpick].iloc[0]
                 im = np.asarray(Image.open(busi_root / mrow["image_rel_path"]).convert("L"), dtype=np.float32) / 255.0
@@ -573,7 +593,7 @@ with tabs[3]:
         opts.append(("Smoke-Test Preview (pipeline check ONLY)", SMOKE_RES_DIR))
 
     if not opts:
-        st.info("Run `run_finetune.py` and `run_experiments.py` on Colab T4 to populate `outputs/results/`.")
+        st.info(f"Run `run_finetune.py --dataset {DATASET_KEY}` and `run_experiments.py --dataset {DATASET_KEY}` on Colab T4 to populate `{REAL_RES_DIR}`.")
     else:
         choice = st.radio("Artifact source", [o[0] for o in opts], horizontal=True)
         rdir = dict(opts)[choice]

@@ -14,6 +14,8 @@ import torch.nn as nn
 from sklearn.metrics import accuracy_score, f1_score
 
 from src.data_prep import find_busi_root
+from src.data_prep_brain import find_brain_image_root
+from src.dataset_registry import get_class_names, get_dataset_spec
 from src.dataset import build_dataloaders
 from src.models import build_model, build_param_groups_with_llrd, verify_model_attention
 from src.utils import (
@@ -138,13 +140,15 @@ def run_single_training(
     seed: int,
     resume: bool,
     smoke_test: bool,
+    num_classes: int = 3,
+    dataset_key: str = "busi",
 ) -> float:
     set_seed(seed)
     device = get_device()
     use_amp = device.type == "cuda"
     run_dir.mkdir(parents=True, exist_ok=True)
 
-    model = build_model(model_kind, num_classes=3, pretrained=True, drop_rate=drop_rate).to(device)
+    model = build_model(model_kind, num_classes=num_classes, pretrained=True, drop_rate=drop_rate).to(device)
     mean, std = model.get_norm_stats()
     print(f"\n[{model_kind}] device={device} | AMP={use_amp} | norm mean={mean} std={std}")
 
@@ -208,6 +212,8 @@ def run_single_training(
         "smoke_test": smoke_test,
         "n_train": int((manifest_df["split"] == "train").sum()),
         "n_val": int((manifest_df["split"] == "val").sum()),
+        "dataset": dataset_key,
+        "num_classes": num_classes,
         "test_status": "untouched",
     }
     save_json(config, run_dir / "config.json")
@@ -276,6 +282,7 @@ def run_single_training(
 
 def main() -> None:
     parser = argparse.ArgumentParser()
+    parser.add_argument("--dataset", choices=["busi", "brain_mri"], default="busi")
     parser.add_argument("--model", choices=["model_a", "model_b", "both"], required=True)
     parser.add_argument("--lr", type=float, default=None, help="Base/head LR (overrides default)")
     parser.add_argument("--layer-decay", type=float, default=None, help="LLRD (default: 1.0 for A, 0.65 for B)")
@@ -293,14 +300,20 @@ def main() -> None:
     parser.add_argument("--tune-lr", action="store_true", help="Tune LR on val macro-F1 over preset grid")
     args = parser.parse_args()
 
-    manifest_df = pd.read_csv(OUTPUT_DATA_DIR / "busi_manifest.csv")
+    spec = get_dataset_spec(args.dataset)
+    manifest_df = pd.read_csv(spec.manifest_csv)
     if args.exclude_conflicts:
         before = len(manifest_df)
         manifest_df = manifest_df[~manifest_df["has_label_conflict"]].reset_index(drop=True)
         print(f"Excluded conflicting-label duplicate groups: {before} -> {len(manifest_df)} images")
 
-    busi_root = find_busi_root(DATA_RAW_DIR)
-    assert busi_root is not None, f"Could not find BUSI under {DATA_RAW_DIR}"
+    class_names = get_class_names(spec, manifest_df)
+    num_classes = len(class_names)
+    busi_root = find_busi_root(spec.raw_dir) if args.dataset == "busi" else find_brain_image_root(spec.raw_dir)
+    assert busi_root is not None, f"Could not find {spec.display_name} images under {spec.raw_dir}"
+    ckpt_root = spec.ckpt_dir
+    ckpt_root.mkdir(parents=True, exist_ok=True)
+    print(f"Dataset={args.dataset} ({spec.display_name}) | classes={class_names} | root={busi_root}")
 
     kinds = ["model_a", "model_b"] if args.model == "both" else [args.model]
     default_lrs = {"model_a": 3e-5, "model_b": 3e-4}
@@ -310,20 +323,20 @@ def main() -> None:
     for kind in kinds:
         ld = args.layer_decay if args.layer_decay is not None else default_ld[kind]
         if args.smoke_test:
-            out_dir = OUTPUT_CKPT_DIR / f"{kind}_smoke"
+            out_dir = ckpt_root / f"{kind}_smoke"
             run_single_training(
                 kind, out_dir, manifest_df, busi_root,
                 lr=args.lr or default_lrs[kind], layer_decay=ld,
                 epochs=1, warmup_epochs=0, batch_size=min(args.batch_size, 4),
                 weight_decay=args.weight_decay, label_smoothing=args.label_smoothing,
                 drop_rate=args.drop_rate, num_workers=0, seed=args.seed,
-                resume=False, smoke_test=True,
+                resume=False, smoke_test=True, num_classes=num_classes, dataset_key=args.dataset,
             )
         elif args.tune_lr:
             rows = []
             for cand_lr in lr_grids[kind]:
                 tag = f"{cand_lr:.0e}".replace("-0", "-")
-                out_dir = OUTPUT_CKPT_DIR / f"{kind}_tune_{tag}"
+                out_dir = ckpt_root / f"{kind}_tune_{tag}"
                 best_f1 = run_single_training(
                     kind, out_dir, manifest_df, busi_root,
                     lr=cand_lr, layer_decay=ld,
@@ -331,14 +344,14 @@ def main() -> None:
                     batch_size=args.batch_size, weight_decay=args.weight_decay,
                     label_smoothing=args.label_smoothing, drop_rate=args.drop_rate,
                     num_workers=args.num_workers, seed=args.seed,
-                    resume=args.resume, smoke_test=False,
+                    resume=args.resume, smoke_test=False, num_classes=num_classes, dataset_key=args.dataset,
                 )
                 rows.append({"model_kind": kind, "lr": cand_lr, "layer_decay": ld, "best_val_f1": best_f1, "run_dir": str(out_dir)})
             res_df = pd.DataFrame(rows).sort_values("best_val_f1", ascending=False)
-            res_df.to_csv(OUTPUT_CKPT_DIR / f"{kind}_lr_tuning.csv", index=False)
+            res_df.to_csv(ckpt_root / f"{kind}_lr_tuning.csv", index=False)
             print(f"\n=== [{kind}] Val LR Tuning Summary ===\n{res_df.to_string(index=False)}")
         else:
-            out_dir = OUTPUT_CKPT_DIR / kind
+            out_dir = ckpt_root / kind
             run_single_training(
                 kind, out_dir, manifest_df, busi_root,
                 lr=args.lr or default_lrs[kind], layer_decay=ld,
@@ -346,7 +359,7 @@ def main() -> None:
                 batch_size=args.batch_size, weight_decay=args.weight_decay,
                 label_smoothing=args.label_smoothing, drop_rate=args.drop_rate,
                 num_workers=args.num_workers, seed=args.seed,
-                resume=args.resume, smoke_test=False,
+                resume=args.resume, smoke_test=False, num_classes=num_classes, dataset_key=args.dataset,
             )
 
 
