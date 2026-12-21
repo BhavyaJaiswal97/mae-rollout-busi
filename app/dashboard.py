@@ -30,6 +30,15 @@ from src.mae_inpainter import MAEInpainter
 from src.metrics import compute_localization_metrics, compute_stability_metrics, make_fill_baseline
 from src.models import build_model
 from src.ocwar import apply_patch_mask_to_tensor, apply_variance_penalty, ocwar_explain, sample_patch_masks
+from src.attributions import compute_attribution
+from src.agreement import compute_agreement_matrices
+from src.artifact_detector import crop_borders_and_resize, score_artifact_attribution
+from src.localization_ext import evaluate_lesion_localization
+from src.mae_recon_error import compute_mae_recon_error_map
+from src.reporting import build_pdf_report, compute_all_class_attributions, compute_ece, run_batch_benchmark
+from src.usf_mae import USFMAENotFoundError, load_usf_mae_model
+from src.head_analysis import run_with_head_ablation, score_all_heads
+from src.faithfulness import run_faithfulness_eval
 from src.rollout import attention_rollout, upsample_map
 from src.utils import get_device
 
@@ -218,11 +227,27 @@ with st.sidebar:
     mask_style = st.radio("Lesion mask style", ["contour", "fill", "hidden"], index=0, horizontal=True)
     show_cbars = st.checkbox("Display colorbars", value=False)
 
+    st.markdown("### Attribution Method (E1 & E2)")
+    ATTR_LABELS = {
+        "rollout": "Attention Rollout",
+        "grad_rollout": "Grad Rollout (Chefer)",
+        "gradcam": "ViT Grad-CAM",
+    }
+    attr_method = st.selectbox("Base method", list(ATTR_LABELS.keys()), format_func=lambda k: ATTR_LABELS[k], index=0)
     st.markdown("### OC-WAR Parameter")
     lam_val = st.slider("Variance penalty λ (instant)", 0.0, 2.0, 0.5, step=0.1,
                         help="S_i = R̄_i · exp(-λ V_i). Updates immediately from cached variance.")
     st.caption("Dragging λ re-weights the cached map instantly without re-running either ViT.")
 
+    st.markdown("### Model B Pretraining")
+    model_b_variant = st.selectbox("Model B weights", ["ImageNet MAE (facebook/vit-mae-base)", "USF-MAE (ultrasound-pretrained)"], index=0)
+    usf_source = st.text_input("USF-MAE path / HF id", value="", placeholder="/path/to/usf_mae.pt or org/repo") if "USF-MAE" in model_b_variant else ""
+    if "USF-MAE" in model_b_variant:
+        try:
+            _, _usf_info = load_usf_mae_model(usf_source, num_classes=NUM_CLASSES)
+            st.success(f"USF-MAE ready ({_usf_info['kind']}, missing={_usf_info['missing_keys']}).")
+        except USFMAENotFoundError as exc:
+            st.warning(str(exc))
     st.markdown("### Scope Notice")
     st.caption("All heatmaps and scores are investigative research outputs for evaluating XAI methods. Nothing here supports clinical diagnostic claims.")
 
@@ -304,7 +329,7 @@ with tabs[0]:
         seed_val = int(a3.number_input("Seed", min_value=0, max_value=9999, value=42, label_visibility="collapsed"))
         dl_slot = a4.empty()
 
-    cache_key = (DATASET_KEY, input_mode, sample_id, upload_tok, occ_pct, k_vars, seed_val)
+    cache_key = (DATASET_KEY, attr_method, input_mode, sample_id, upload_tok, occ_pct, k_vars, seed_val)
     if run_live or "lc" not in st.session_state or st.session_state.get("lc_key") != cache_key:
         models, device = load_both_models(DATASET_KEY, NUM_CLASSES)
         ma, na = models["model_a"]["model"], models["model_a"]["norm"]
@@ -327,12 +352,13 @@ with tabs[0]:
 
         img_raw = raw_tensor[0].numpy()
         with st.spinner("Computing Attention Rollout & mask-aware OC-WAR..."):
-            with torch.no_grad():
-                lga, rma = attention_rollout(ma, xa.unsqueeze(0), normalize=True)
-                pra = torch.softmax(lga, dim=-1)[0].cpu().numpy()
-                prb = torch.softmax(mb(xb.unsqueeze(0)), dim=-1)[0].cpu().numpy()
-            e1_orig = rma[0].cpu().numpy()
+            lga, e1_orig, _ = compute_attribution(ma, xa.unsqueeze(0), method=attr_method)
+            lgb, e2_attr_orig, _ = compute_attribution(mb, xb.unsqueeze(0), method=attr_method)
+            pra = torch.softmax(lga, dim=-1)[0].cpu().numpy()
+            prb = torch.softmax(lgb, dim=-1)[0].cpu().numpy()
             oc_orig = ocwar_explain(mb, xb, k=k_vars, mask_ratio_range=(0.10, 0.30), lam=0.5, seed=seed_val)
+            if attr_method != 'rollout':
+                oc_orig['orig_map'] = e2_attr_orig
 
             if occ_pct > 0:
                 vm = sample_patch_masks(1, 14, (occ_pct / 100.0, occ_pct / 100.0), rng=np.random.default_rng(seed_val))
@@ -343,12 +369,13 @@ with tabs[0]:
             else:
                 xa_o, xb_o, img_occ, vis_14 = xa, xb, img_raw, np.ones((14, 14), dtype=bool)
 
-            with torch.no_grad():
-                lga_o, rma_o = attention_rollout(ma, xa_o.unsqueeze(0), normalize=True)
-                pra_o = torch.softmax(lga_o, dim=-1)[0].cpu().numpy()
-                prb_o = torch.softmax(mb(xb_o.unsqueeze(0)), dim=-1)[0].cpu().numpy()
-            e1_occ = rma_o[0].cpu().numpy()
+            lga_o, e1_occ, _ = compute_attribution(ma, xa_o.unsqueeze(0), method=attr_method)
+            lgb_o, e2_attr_occ, _ = compute_attribution(mb, xb_o.unsqueeze(0), method=attr_method)
+            pra_o = torch.softmax(lga_o, dim=-1)[0].cpu().numpy()
+            prb_o = torch.softmax(lgb_o, dim=-1)[0].cpu().numpy()
             oc_occ = ocwar_explain(mb, xb_o, k=k_vars, mask_ratio_range=(0.10, 0.30), lam=0.5, seed=seed_val + 99)
+            if attr_method != 'rollout':
+                oc_occ['orig_map'] = e2_attr_occ
 
         st.session_state["lc_key"] = cache_key
         st.session_state["lc"] = {
@@ -389,8 +416,17 @@ with tabs[0]:
     kc[1].markdown(kpi_html("E2 Stability (ρ)", f"{st2['spearman']:.3f}", f"T20 {st2['topk_recall']:.2f} · pred {CLASS_NAMES[int(lc['prb'].argmax())]}", "#6b7280"), unsafe_allow_html=True)
     kc[2].markdown(kpi_html(f"E3 OC-WAR (λ={lam_val:.1f})", f"{st3['spearman']:.3f}", f"Δ vs E2: {st3['spearman']-st2['spearman']:+.3f} · T20 {st3['topk_recall']:.2f}", "#991b1b"), unsafe_allow_html=True)
     kc[3].markdown(kpi_html("C3 Instability", f"{inst_score:.4f}", f"Top-20% var · max {lc['oc_orig']['var_map'].max():.3f}", "#4b5563"), unsafe_allow_html=True)
-    if l3 is not None:
-        kc[4].markdown(kpi_html("E3 Dice@20%", f"{l3['topk']['20pct']['dice']:.3f}", f"E1 {l1['topk']['20pct']['dice']:.2f} · E2 {l2['topk']['20pct']['dice']:.2f} · PG {'HIT' if l3['pointing_game'] else 'MISS'}", "#b91c1c"), unsafe_allow_html=True)
+    lx3 = evaluate_lesion_localization(upsample_map(e3_orig, 224), lc["gt_mask"] if lc["has_mask"] else None, top_k_frac=0.20)
+    if lx3 is not None:
+        kc[4].markdown(
+            kpi_html(
+                "Localization (E3)",
+                f"IoU {lx3['iou_top20']:.2f}",
+                f"PG {'HIT' if lx3['pointing_game'] else 'MISS'} · Energy {lx3['energy_ratio']*100:.1f}%",
+                "#b91c1c",
+            ),
+            unsafe_allow_html=True,
+        )
     else:
         kc[4].markdown(kpi_html("Localization", "N/A", "No lesion mask provided", "#9ca3af"), unsafe_allow_html=True)
 
@@ -443,6 +479,180 @@ with tabs[0]:
     image_card(oc_cols[1], "E1 Occluded", f"ρ={st1['spearman']:.2f} · T20={st1['topk_recall']:.2f}", lc["img_occ"], upsample_map(lc["e1_occ"]), cmap=cmap_choice, alpha=alpha_val)
     image_card(oc_cols[2], "E2 Occluded", f"ρ={st2['spearman']:.2f} · T20={st2['topk_recall']:.2f}", lc["img_occ"], upsample_map(lc["oc_occ"]["orig_map"]), cmap=cmap_choice, alpha=alpha_val)
     image_card(oc_cols[3], f"E3 Occ (λ={lam_val:.1f})", f"ρ={st3['spearman']:.2f} · T20={st3['topk_recall']:.2f}", lc["img_occ"], upsample_map(e3_occ), cmap=cmap_choice, alpha=alpha_val)
+
+    # Feature 5: Shortcut / Artifact Detector + Crop & Re-run
+    sec_bar("Shortcut & Artifact Detector", "Attribution mass on scanner borders & bright caliper/text markers")
+    with st.container(border=True):
+        ac1, ac2, ac3, ac4 = st.columns([1.0, 1.0, 1.0, 1.2])
+        art_border = ac1.slider("Border width (%)", 2, 18, 8, step=1) / 100.0
+        art_bright = ac2.slider("Bright marker ≥", 0.70, 0.99, 0.90, step=0.02)
+        art_thresh = ac3.slider("Flag threshold (%)", 5, 60, 25, step=5)
+        art_model = ac4.selectbox("Artifact check map", ["E3: OC-WAR", "E2: Model B", "E1: Model A"])
+
+        art_hm = upsample_map(e3_orig if "E3" in art_model else (lc["oc_orig"]["orig_map"] if "E2" in art_model else lc["e1_orig"]), 224)
+        ares = score_artifact_attribution(art_hm, lc["img_raw"], border_frac=art_border, bright_thresh=art_bright, flag_threshold_pct=art_thresh)
+
+        am1, am2, am3, am4 = st.columns(4)
+        am1.metric("Border mass", f"{ares['border_pct']:.1f}%")
+        am2.metric("Bright markers", f"{ares['bright_marker_pct']:.1f}%")
+        am3.metric("Combined artifact", f"{ares['combined_pct']:.1f}%", f"area {ares['artifact_area_pct']:.1f}%")
+        am4.metric("Shortcut Flag", "FLAGGED" if ares["flagged"] else "CLEAR", f"thr {art_thresh}%")
+        if ares["flagged"]:
+            st.warning(f"Artifact warning: {ares['combined_pct']:.1f}% of {art_model} attribution lies on borders/bright markers (> {art_thresh}%).")
+
+        if st.button("Crop borders & re-run (before vs. after)", use_container_width=True):
+            try:
+                models, dev = load_both_models(DATASET_KEY, NUM_CLASSES)
+                is_a = "E1" in art_model
+                mdl_a = models["model_a" if is_a else "model_b"]["model"]
+                norm_a = models["model_a" if is_a else "model_b"]["norm"]
+                cropped_raw = crop_borders_and_resize(lc["img_raw"], border_frac=art_border, out_size=224)
+                rgb_c = Image.merge("RGB", (Image.fromarray((cropped_raw * 255).astype(np.uint8)),) * 3)
+                x_c = build_transforms(224, norm_a[0], norm_a[1], False)(rgb_c).unsqueeze(0).to(dev)
+                with st.spinner("Re-running on border-cropped scan..."):
+                    lg_c, mp_c14, mp_c224 = compute_attribution(mdl_a, x_c, method="rollout")
+                p_orig = lc["pra"] if is_a else lc["prb"]
+                p_crop = torch.softmax(lg_c, -1)[0].cpu().numpy()
+                rho_c = compute_stability_metrics(art_hm, mp_c224)["spearman"]
+                cc1, cc2, cc3 = st.columns(3)
+                image_card(cc1, "Before (with border mask)", f"pred={CLASS_NAMES[int(p_orig.argmax())]} ({p_orig.max():.2f})",
+                           lc["img_raw"], art_hm, ares["masks"]["combined"].astype(np.uint8), mask_style="fill", cmap=cmap_choice, alpha=alpha_val)
+                image_card(cc2, "After Crop & Re-run", f"pred={CLASS_NAMES[int(p_crop.argmax())]} ({p_crop.max():.2f})",
+                           cropped_raw, mp_c224, cmap=cmap_choice, alpha=alpha_val)
+                d_c = mp_c224 - art_hm
+                lm_c = max(0.05, float(np.abs(d_c).max()))
+                image_card(cc3, "After − Before Diff", f"Spearman ρ={rho_c:.3f}", d_c, cmap="RdBu_r", vlim=(-lm_c, lm_c), cbar=True)
+            except Exception as exc:
+                st.error(f"Crop & re-run failed: {exc}")
+
+    # Feature 2: Cached Deletion / Insertion Faithfulness (k=0..100 step 5)
+    sec_bar("04 · Faithfulness Curves (Deletion / Insertion, step 5%)", "AOPC and AUC per method and model")
+    with st.container(border=True):
+        fc1, fc2 = st.columns([1.2, 2.0])
+        del_fill = fc1.radio("Deletion fill", ["mean", "blur"], horizontal=True)
+        run_faith = fc2.button("Run faithfulness (k=0..100%, step 5%)", use_container_width=True)
+        f_key = (st.session_state.get("lc_key"), round(lam_val, 2), del_fill)
+        if run_faith:
+            try:
+                models, dev = load_both_models(DATASET_KEY, NUM_CLASSES)
+                ma_f, mb_f = models["model_a"]["model"], models["model_b"]["model"]
+                tca, tcb = int(lc["pra"].argmax()), int(lc["prb"].argmax())
+                specs = [
+                    ("E1 (Model A)", ma_f, lc["xa"].to(dev), lc["e1_orig"], tca),
+                    ("E2 (Model B)", mb_f, lc["xb"].to(dev), lc["oc_orig"]["orig_map"], tcb),
+                    (f"E3 OC-WAR (λ={lam_val:.1f})", mb_f, lc["xb"].to(dev), e3_orig, tcb),
+                ]
+                with st.spinner("Computing k=0..100% deletion & insertion curves (step 5%)..."):
+                    f_out = {
+                        nm: run_faithfulness_eval(mdl, xin, mp, tc, del_fill=del_fill, ins_fill="blur", step_pct=5, chunk_size=11)
+                        for nm, mdl, xin, mp, tc in specs
+                    }
+                st.session_state["faith_cache"] = {"key": f_key, "data": f_out}
+            except Exception as exc:
+                st.error(f"Faithfulness evaluation failed: {exc}")
+        f_cache = st.session_state.get("faith_cache")
+        if f_cache and f_cache["key"] == f_key:
+            fdata = f_cache["data"]
+            g1, g2 = st.columns(2)
+            pal = ["#1f2937", "#6b7280", "#991b1b"]
+            for col, (ck, ttl) in zip((g1, g2), [("del_curve", f"Deletion ({del_fill} fill) — lower AUC better"), ("ins_curve", "Insertion (blur fill) — higher AUC better")]):
+                fig, ax = plt.subplots(figsize=(5.0, 2.7), facecolor="#ffffff")
+                for (nm, res), color in zip(fdata.items(), pal):
+                    ax.plot(res["pcts"], res[ck], marker="o", markersize=3, linewidth=1.8, color=color, label=nm)
+                ax.set_title(ttl, fontsize=9.2, fontweight="bold", color="#111827")
+                ax.set_xlabel("Patches (%)", fontsize=8, color="#4b5563")
+                ax.set_ylabel("Target class prob.", fontsize=8, color="#4b5563")
+                ax.set_ylim(-0.02, 1.02); ax.grid(alpha=0.3)
+                ax.spines["top"].set_visible(False); ax.spines["right"].set_visible(False)
+                ax.legend(frameon=False, fontsize=7.5)
+                plt.tight_layout(pad=0.3)
+                col.pyplot(fig, use_container_width=True); plt.close(fig)
+            rows = [{"Method": nm, "Del AUC ↓": round(r["del_auc"], 4), "Del AOPC ↑": round(r["del_aopc"], 4),
+                     "Ins AUC ↑": round(r["ins_auc"], 4), "Ins AOPC ↑": round(r["ins_aopc"], 4)} for nm, r in fdata.items()]
+            st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+        else:
+            st.caption("Click 'Run faithfulness' to compute cached AOPC & AUC curves (reuses batched inference).")
+
+    # Feature 8: MAE Reconstruction-Error Map vs. OC-WAR Variance V_i
+    sec_bar("MAE Reconstruction-Error Uncertainty vs. Variance V_i", "Reconstructs masked patches at chosen occlusion % and correlates with V_i")
+    with st.container(border=True):
+        if st.button("Compute MAE reconstruction-error map", use_container_width=True):
+            if lc["occ_pct"] == 0:
+                st.warning("Set Occlusion % above 0% first so there are masked patches to reconstruct.")
+            else:
+                try:
+                    inp = load_inpainter()
+                    with st.spinner("Decoding masked patches & computing per-patch MSE..."):
+                        re_out = compute_mae_recon_error_map(
+                            inpainter=inp,
+                            x_src=lc["xa"],
+                            keep_mask_14x14=lc["vis_14"],
+                            src_mean=lc["na"][0],
+                            src_std=lc["na"][1],
+                            var_map_14x14=lc["oc_orig"]["var_map"],
+                        )
+                    st.session_state["recon_err_cache"] = {"key": st.session_state.get("lc_key"), "res": re_out}
+                except Exception as exc:
+                    st.error(f"Reconstruction-error computation failed: {exc}")
+
+        rec_c = st.session_state.get("recon_err_cache")
+        if rec_c and rec_c["key"] == st.session_state.get("lc_key"):
+            rr = rec_c["res"]
+            rc1, rc2, rc3, rc4 = st.columns(4)
+            image_card(rc1, "MAE Reconstruction", f"masked MSE={rr['mean_masked_mse']:.4f}", rr["raw_recon"], cmap="gray")
+            image_card(rc2, "Recon Error Map", "per-patch MSE (norm)", upsample_map(rr["err_norm_14"], 224), cmap="inferno", cbar=True)
+            image_card(rc3, "OC-WAR Variance V_i", "mask-aware variance", upsample_map(lc["oc_orig"]["var_map"], 224), cmap="inferno", cbar=True)
+            image_card(rc4, "Error Overlay on Scan", f"ρ(mask)={rr['spearman_masked']:.2f}", lc["img_raw"], upsample_map(rr["err_norm_14"], 224), cmap="magma", alpha=alpha_val)
+            st.caption(
+                f"Correlation with V_i — All 196 patches: Spearman ρ={rr['spearman_all']:.3f}, Pearson r={rr['pearson_all']:.3f}  |  "
+                f"Masked patches only: Spearman ρ={rr['spearman_masked']:.3f}, Pearson r={rr['pearson_masked']:.3f}"
+            )
+        else:
+            st.caption("Click the button above to compare MAE reconstruction error directly against OC-WAR variance V_i.")
+
+    # Feature 9: Class-Switching View + One-Click PDF Report Export
+    sec_bar("Class-Switching Attribution View & PDF Report", "Compare class-conditional maps for every class and export a PDF")
+    with st.container(border=True):
+        cs1, cs2, cs3 = st.columns([1.1, 1.1, 1.4])
+        cs_model = cs1.selectbox("Class-switch model", ["Model B (MAE)", "Model A (Supervised)"])
+        cs_meth = cs2.selectbox("Class-conditional method", ["gradcam", "grad_rollout"])
+        if cs3.button("Generate maps for all classes", use_container_width=True):
+            try:
+                models, dev = load_both_models(DATASET_KEY, NUM_CLASSES)
+                mdl_cs = models["model_b" if "Model B" in cs_model else "model_a"]["model"]
+                x_cs = (lc["xb"] if "Model B" in cs_model else lc["xa"]).unsqueeze(0).to(dev)
+                with st.spinner(f"Running {cs_meth} for all {len(CLASS_NAMES)} classes..."):
+                    cs_maps = compute_all_class_attributions(mdl_cs, x_cs, CLASS_NAMES, method=cs_meth)
+                st.session_state["cs_cache"] = {"key": (st.session_state.get("lc_key"), cs_model, cs_meth), "maps": cs_maps}
+            except Exception as exc:
+                st.error(f"Class-switching failed: {exc}")
+        cs_c = st.session_state.get("cs_cache")
+        if cs_c and cs_c["key"] == (st.session_state.get("lc_key"), cs_model, cs_meth):
+            csc = st.columns(len(CLASS_NAMES))
+            for col, cn in zip(csc, CLASS_NAMES):
+                pr_vec = lc["prb"] if "Model B" in cs_model else lc["pra"]
+                p_idx = CLASS_NAMES.index(cn)
+                image_card(col, f"Target: {cn}", f"p={pr_vec[p_idx]:.3f}", lc["img_raw"], cs_c["maps"][cn],
+                           gt_ov, mask_style, cmap_choice, alpha_val)
+
+        # One-click PDF report
+        pdf_png = export_figure_png(lc, e3_orig, e3_occ, lam_val, cmap_choice, alpha_val, mask_style)
+        pdf_settings = {
+            "dataset": DATASET_KEY, "weights": f"{tier_a}/{tier_b}",
+            "occ_pct": lc["occ_pct"], "K": lc["k_vars"], "lambda": f"{lam_val:.1f}", "seed": lc["seed"],
+        }
+        pdf_rows = [
+            {"Method": "E1 (Model A)", "Spearman": f"{st1['spearman']:.3f}", "Top20": f"{st1['topk_recall']:.2f}", "Dice20": f"{l1['topk']['20pct']['dice']:.3f}" if l1 else "N/A"},
+            {"Method": "E2 (Model B)", "Spearman": f"{st2['spearman']:.3f}", "Top20": f"{st2['topk_recall']:.2f}", "Dice20": f"{l2['topk']['20pct']['dice']:.3f}" if l2 else "N/A"},
+            {"Method": f"E3 (OC-WAR λ={lam_val:.1f})", "Spearman": f"{st3['spearman']:.3f}", "Top20": f"{st3['topk_recall']:.2f}", "Dice20": f"{l3['topk']['20pct']['dice']:.3f}" if l3 else "N/A"},
+        ]
+        st.download_button(
+            "Download One-Click PDF Report",
+            data=build_pdf_report(lc["sample_id"], pdf_settings, pdf_rows, pdf_png),
+            file_name=f"report_{lc['sample_id'].replace('/', '_').replace(' ', '')}.pdf",
+            mime="application/pdf",
+            use_container_width=True,
+        )
 
     # Live C2 Comparison
     if run_c2 or "c2_cache" in st.session_state:
@@ -540,6 +750,124 @@ with tabs[1]:
                     st.caption("Click the button above to plot live stability decay for this image.")
 
 
+
+        sec_bar("Method Agreement Matrix (All Pairs)", "Spearman ρ · Top-20% IoU · SSIM across models & methods")
+        with st.container(border=True):
+            ag_btn = st.button("Compute agreement matrix (Model A & B × 3 methods + OC-WAR)", use_container_width=True)
+            ag_key = (st.session_state.get("lc_key"), round(lam_val, 2))
+            if ag_btn:
+                try:
+                    models, dev = load_both_models(DATASET_KEY, NUM_CLASSES)
+                    ma_g, mb_g = models["model_a"]["model"], models["model_b"]["model"]
+                    xa_g, xb_g = lc["xa"].unsqueeze(0).to(dev), lc["xb"].unsqueeze(0).to(dev)
+                    with st.spinner("Computing 7 attribution maps & pairwise matrices..."):
+                        maps_224 = {
+                            "A: Rollout": compute_attribution(ma_g, xa_g, "rollout")[2],
+                            "A: GradRoll": compute_attribution(ma_g, xa_g, "grad_rollout")[2],
+                            "A: GradCAM": compute_attribution(ma_g, xa_g, "gradcam")[2],
+                            "B: Rollout": compute_attribution(mb_g, xb_g, "rollout")[2],
+                            "B: GradRoll": compute_attribution(mb_g, xb_g, "grad_rollout")[2],
+                            "B: GradCAM": compute_attribution(mb_g, xb_g, "gradcam")[2],
+                            "B: OC-WAR": upsample_map(e3_map, 224),
+                        }
+                        names, mats = compute_agreement_matrices(maps_224, top_k_frac=0.20)
+                    st.session_state["ag_cache"] = {"key": ag_key, "names": names, "mats": mats}
+                except Exception as exc:
+                    st.error(f"Agreement computation failed: {exc}")
+
+            ag_cache = st.session_state.get("ag_cache")
+            if ag_cache and ag_cache["key"] == ag_key:
+                names, mats = ag_cache["names"], ag_cache["mats"]
+                cols_ag = st.columns(3)
+                specs_ag = [
+                    ("spearman", "Spearman Correlation", "RdBu_r", -1.0, 1.0),
+                    ("topk_iou", "Top-20% Region IoU", "Reds", 0.0, 1.0),
+                    ("ssim", "SSIM", "Reds", 0.0, 1.0),
+                ]
+                for col, (mk, ttl, cm, vmin, vmax) in zip(cols_ag, specs_ag):
+                    mat = mats[mk]
+                    fig, ax = plt.subplots(figsize=(4.4, 3.8), facecolor="#ffffff")
+                    im = ax.imshow(mat, cmap=cm, vmin=vmin, vmax=vmax)
+                    ax.set_xticks(range(len(names))); ax.set_xticklabels(names, rotation=45, ha="right", fontsize=6.8)
+                    ax.set_yticks(range(len(names))); ax.set_yticklabels(names, fontsize=6.8)
+                    for i in range(len(names)):
+                        for j in range(len(names)):
+                            val = mat[i, j]
+                            if np.isfinite(val):
+                                tc = "white" if (val > 0.65 or val < -0.5) else "#111827"
+                                ax.text(j, i, f"{val:.2f}", ha="center", va="center", fontsize=5.8, color=tc)
+                    ax.set_title(ttl, fontsize=9.2, fontweight="bold", color="#111827", pad=8)
+                    fig.colorbar(im, ax=ax, fraction=0.042, pad=0.03)
+                    plt.tight_layout(pad=0.3)
+                    col.pyplot(fig, use_container_width=True); plt.close(fig)
+            else:
+                st.caption("Click the button above to compare every pair of methods and models.")
+
+
+        sec_bar("Head-Level Analysis & Ablation (12×12 Heads)", "Entropy/Gini concentration sweep + zero-ablation activation patching")
+        with st.container(border=True):
+            hc1, hc2, hc3 = st.columns([1.1, 1.0, 1.4])
+            h_model_name = hc1.selectbox("Inspect model", ["Model B (MAE)", "Model A (Supervised)"])
+            h_metric = hc2.radio("Concentration metric", ["entropy", "gini"], horizontal=True)
+            run_heads = hc3.button("Sweep 12×12 heads", use_container_width=True)
+            h_key = (st.session_state.get("lc_key"), h_model_name, h_metric)
+            if run_heads:
+                try:
+                    models, dev = load_both_models(DATASET_KEY, NUM_CLASSES)
+                    mdl_h = models["model_b" if "Model B" in h_model_name else "model_a"]["model"]
+                    x_h = (lc["xb"] if "Model B" in h_model_name else lc["xa"]).unsqueeze(0).to(dev)
+                    with st.spinner("Scoring all 144 CLS-to-patch attention heads..."):
+                        h_res = score_all_heads(mdl_h, x_h, metric=h_metric, top_k=5)
+                    st.session_state["head_cache"] = {"key": h_key, "res": h_res}
+                except Exception as exc:
+                    st.error(f"Head sweep failed: {exc}")
+
+            h_cache = st.session_state.get("head_cache")
+            if h_cache and h_cache["key"] == h_key:
+                hr = h_cache["res"]
+                hm_col, th_col = st.columns([1.15, 2.0])
+                with hm_col:
+                    fig, ax = plt.subplots(figsize=(4.0, 3.6), facecolor="#ffffff")
+                    cm_h = "inferno_r" if h_metric == "entropy" else "inferno"
+                    im = ax.imshow(hr["score_matrix"], cmap=cm_h)
+                    ax.set_xlabel("Head (0..11)", fontsize=8); ax.set_ylabel("Layer (0..11)", fontsize=8)
+                    ax.set_title(f"12×12 {h_metric.capitalize()} Map", fontsize=9.2, fontweight="bold")
+                    fig.colorbar(im, ax=ax, fraction=0.044, pad=0.03)
+                    plt.tight_layout(pad=0.3)
+                    st.pyplot(fig, use_container_width=True); plt.close(fig)
+                with th_col:
+                    st.caption("Top 5 most concentrated heads (candidates for sink/artifact behavior):")
+                    tcols = st.columns(5)
+                    for col, th in zip(tcols, hr["top_heads"]):
+                        image_card(col, f"L{th['layer']}·H{th['head']}", f"{h_metric}={th['score']:.3f}",
+                                   lc["img_raw"], upsample_map(th["map_14"]), cmap=cmap_choice, alpha=alpha_val)
+
+                # Head-ablation toggle
+                choices = [f"L{t['layer']}:H{t['head']}" for t in hr["top_heads"]]
+                sel_ablate = st.multiselect("Zero out (ablate) selected heads", choices, default=[])
+                if sel_ablate and st.button("Run head ablation / patching", use_container_width=True):
+                    try:
+                        models, dev = load_both_models(DATASET_KEY, NUM_CLASSES)
+                        mdl_h = models["model_b" if "Model B" in h_model_name else "model_a"]["model"]
+                        x_h = (lc["xb"] if "Model B" in h_model_name else lc["xa"]).unsqueeze(0).to(dev)
+                        pairs = [(int(s.split(":")[0][1:]), int(s.split(":")[1][1:])) for s in sel_ablate]
+                        with st.spinner(f"Patching {len(pairs)} head(s) to zero..."):
+                            lg_0, mp_0 = run_with_head_ablation(mdl_h, x_h, [])
+                            lg_1, mp_1 = run_with_head_ablation(mdl_h, x_h, pairs)
+                        p0 = torch.softmax(lg_0, -1)[0].cpu().numpy()
+                        p1 = torch.softmax(lg_1, -1)[0].cpu().numpy()
+                        rho_ab = compute_stability_metrics(mp_0, mp_1)["spearman"]
+                        ab1, ab2, ab3 = st.columns([1.0, 1.0, 1.2])
+                        image_card(ab1, "Original Rollout", f"pred={CLASS_NAMES[int(p0.argmax())]} ({p0.max():.2f})", lc["img_raw"], upsample_map(mp_0), cmap=cmap_choice, alpha=alpha_val)
+                        image_card(ab2, f"Ablated ({len(pairs)} head(s))", f"pred={CLASS_NAMES[int(p1.argmax())]} ({p1.max():.2f})", lc["img_raw"], upsample_map(mp_1), cmap=cmap_choice, alpha=alpha_val)
+                        diff_ab = upsample_map(mp_1) - upsample_map(mp_0)
+                        lm_ab = max(0.05, float(np.abs(diff_ab).max()))
+                        image_card(ab3, "Rollout Shift", f"Spearman ρ={rho_ab:.3f}", diff_ab, cmap="RdBu_r", vlim=(-lm_ab, lm_ab), cbar=True)
+                    except Exception as exc:
+                        st.error(f"Head ablation failed: {exc}")
+            else:
+                st.caption("Click 'Sweep 12×12 heads' to identify the most concentrated heads and test ablating them.")
+
 # =====================================================================
 # TAB 3: BUSI DATA AUDIT
 # =====================================================================
@@ -628,3 +956,49 @@ with tabs[3]:
             wrows = [{"Metric": mk, "Comparison": ck, "N": cv["n"], "Mean Diff": round(cv["mean_diff"], 4), "p-value": round(cv["p_value"], 4)}
                      for mk, comps in s["wilcoxon"].items() for ck, cv in comps.items()]
             st.dataframe(pd.DataFrame(wrows), use_container_width=True, hide_index=True)
+
+    sec_bar("Calibration (ECE) & Batch Test Benchmark", "Evaluate all methods across test split with CSV export")
+    with st.container(border=True):
+        if not MANIFEST_CSV.exists() or busi_root is None:
+            st.info("Download the active dataset locally to run batch ECE calibration & CSV benchmarking.")
+        else:
+            bc1, bc2 = st.columns([1.2, 2.0])
+            b_limit = bc1.number_input("Max test images (CPU-friendly)", min_value=2, max_value=500, value=6)
+            if bc2.button("Run batch benchmark + ECE", use_container_width=True):
+                try:
+                    models, dev = load_both_models(DATASET_KEY, NUM_CLASSES)
+                    ma_b, na_b = models["model_a"]["model"], models["model_a"]["norm"]
+                    mb_b, nb_b = models["model_b"]["model"], models["model_b"]["norm"]
+                    tdf = pd.read_csv(MANIFEST_CSV)
+                    tdf = tdf[tdf["split"] == "test"].head(int(b_limit)).reset_index(drop=True)
+                    dsa = BUSIDataset(tdf, busi_root, transform=build_transforms(224, na_b[0], na_b[1], False), return_mask=True, split_name="test")
+                    dsb = BUSIDataset(tdf, busi_root, transform=build_transforms(224, nb_b[0], nb_b[1], False), return_mask=True, split_name="test")
+                    with st.spinner(f"Benchmarking all methods on {len(tdf)} test images..."):
+                        pa_list, pb_list, yt_list = [], [], []
+                        for idx_t in range(len(tdf)):
+                            with torch.no_grad():
+                                pa_list.append(torch.softmax(ma_b(dsa[idx_t]["image"].unsqueeze(0).to(dev)), -1)[0].cpu().numpy())
+                                pb_list.append(torch.softmax(mb_b(dsb[idx_t]["image"].unsqueeze(0).to(dev)), -1)[0].cpu().numpy())
+                            yt_list.append(int(tdf.at[idx_t, "label"]))
+                        ece_a = compute_ece(yt_list, np.asarray(pa_list))
+                        ece_b = compute_ece(yt_list, np.asarray(pb_list))
+                        bm = run_batch_benchmark(ma_b, mb_b, dsa, dsb, dev, max_images=int(b_limit), occ_frac=0.40, ocwar_k=3, lam=lam_val, seed=42)
+                    st.session_state["batch_cache"] = {"ece_a": ece_a["ece"], "ece_b": ece_b["ece"], "n": len(tdf), "summary": bm["summary"], "per_image": bm["per_image"]}
+                except Exception as exc:
+                    st.error(f"Batch benchmark failed: {exc}")
+
+            bc = st.session_state.get("batch_cache")
+            if bc:
+                em1, em2, em3 = st.columns(3)
+                em1.metric("Model A ECE ↓", f"{bc['ece_a']:.4f}")
+                em2.metric("Model B ECE ↓", f"{bc['ece_b']:.4f}")
+                em3.metric("Test images evaluated", str(bc["n"]))
+                st.dataframe(bc["summary"], use_container_width=True, hide_index=True)
+                st.download_button(
+                    "Export Batch Results CSV",
+                    data=bc["per_image"].to_csv(index=False).encode("utf-8"),
+                    file_name=f"{DATASET_KEY}_batch_benchmark.csv",
+                    mime="text/csv",
+                    use_container_width=True,
+                )
+
