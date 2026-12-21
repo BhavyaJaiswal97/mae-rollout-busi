@@ -15,6 +15,32 @@ A reproducible Explainable AI (XAI) course project evaluating whether self-super
 
 > **Scope and Disclaimer:** All heatmaps, metrics, and visualizations produced by this repository are investigative tools for studying post-hoc model explanations. Nothing in this project supports clinical diagnostic claims or medical decision-making.
 
+## Plain-English Guide
+
+### What is a Masked Autoencoder (MAE)?
+A Masked Autoencoder is a way to train a Vision Transformer without class labels, similar to a visual fill-in-the-blanks exercise. During pretraining, 75% of an image's square patches are hidden, the encoder sees only the remaining 25%, and a lightweight decoder learns to reconstruct the missing patches. Afterward, the decoder is discarded and the encoder is fine-tuned on breast ultrasound classification. Unlike a supervised ImageNet model trained only to predict labels, MAE is forced to learn how surrounding image regions relate to one another. In this project, `mask_ratio=0.0` is set during fine-tuning and explanation so all 196 patches are kept.
+
+### What is Attention Rollout?
+A Vision Transformer processes an image through 12 layers of self-attention, deciding how much each patch influences every other patch. Attention Rollout averages attention across heads in each layer, adds a residual identity term so information carried straight through is preserved, and multiplies these matrices across all layers. Reading the final row for the classification token (`CLS`) gives a `14x14` map showing which ultrasound patches contributed most to the network's representation.
+
+### How This Project Works (Step by Step)
+1. **Audit and split the data:** Load the 780 BUSI breast ultrasound images, merge multiple lesion masks by union, cluster exact and near-duplicate scans (flagging 8 conflicting-label groups), and create a leak-free 70/15/15 split.
+2. **Train two matched models:** Fine-tune a supervised ImageNet ViT-B/16 (Model A) and an MAE-pretrained ViT-B/16 (Model B) using the same split, augmentations, and CLS-token pooling, with validation-only learning-rate tuning and layer-wise LR decay for MAE.
+3. **Generate explanations:** Produce standard Attention Rollout maps for both models (E1 and E2), plus **OC-WAR** (E3), which hides mild random patches (10-30%) across `K` copies, measures each patch's mean relevance and variance strictly when that patch is visible, and downweights unstable patches.
+4. **Test thoroughly instead of guessing:** Hide 20% to 70% of patches to measure explanation stability; compare heatmaps against radiologist lesion masks (`IoU`, `Dice`, `Pointing Game`); run deletion and insertion curves using three fills (mean, blur, and shared frozen MAE decoder inpainting); and test whether OC-WAR variance helps flag misclassified images.
+5. **Explore interactively:** Launch the Streamlit dashboard to inspect any BUSI scan (or upload a custom ultrasound image), drag the variance penalty `lambda`, compare `E3 - E2` differences, and run live MAE inpainting.
+
+### How This Project Is Different and Helpful
+- **Not just heatmaps:** Many student projects stop at showing visual overlays. This study quantitatively tests stability, localization, and faithfulness with bootstrap 95% confidence intervals and paired Wilcoxon tests.
+- **Controlled comparison:** Both models share the same ViT-B/16 architecture, dataset split, augmentations, and rollout formula, isolating the effect of pretraining.
+- **Mask-aware stability (OC-WAR):** Variance is computed only over variants where a patch is actually visible, so the occlusion mask itself does not corrupt the instability score.
+- **Fill-sensitive faithfulness (C2):** Using zero/mean, blur, and the same frozen MAE decoder inpainter for both models checks whether conclusions depend on artificial square-box artifacts, while openly noting reconstruction leakage risk.
+- **Practical error warning (C3):** Tests whether unstable explanations provide a useful signal for catching wrong predictions alongside standard softmax confidence.
+- **Rigorous data hygiene:** Explicitly documents BUSI near-duplicates, multi-mask merging, and 8 conflicting-label clusters before model training.
+
+Nothing in this repository replaces clinical judgment or supports diagnostic claims; it is an investigative benchmark for understanding how Vision Transformer explanations behave under perturbation.
+
+
 ## Research Question
 
 Does Masked Autoencoder (MAE) pretraining make Vision Transformer (ViT-B/16) Attention Rollout explanations more **stable**, **faithful**, and **aligned with ground-truth lesions** than supervised ImageNet pretraining when breast ultrasound images are progressively occluded?
