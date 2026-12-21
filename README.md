@@ -1,9 +1,9 @@
 ## Run on Your PC (Quickstart)
 
-Requires Python 3.10+. Works on Windows, macOS, and Linux (CPU or NVIDIA GPU).
+Requires Python 3.10+ (and Git, or download the ZIP from GitHub). Works on Windows, macOS, and Linux (CPU or NVIDIA GPU).
 
-- **macOS / Linux / WSL2:** `git clone https://github.com/BhavyaJaiswal97/mae-xai.git && cd mae-xai && python3 -m venv .venv && source .venv/bin/activate && pip install -r requirements.txt && streamlit run app/dashboard.py`
-- **Windows (PowerShell):** `git clone https://github.com/BhavyaJaiswal97/mae-xai.git; cd mae-xai; python -m venv .venv; .venv\Scripts\Activate.ps1; pip install -r requirements.txt; streamlit run app/dashboard.py`
+- **macOS / Linux / WSL2:** `git clone https://github.com/BhavyaJaiswal97/mae-rollout-busi.git && cd mae-rollout-busi && python3 -m venv .venv && source .venv/bin/activate && pip install -r requirements.txt && streamlit run app/dashboard.py`
+- **Windows (PowerShell):** `git clone https://github.com/BhavyaJaiswal97/mae-rollout-busi.git; cd mae-rollout-busi; python -m venv .venv; .venv\Scripts\Activate.ps1; pip install -r requirements.txt; streamlit run app/dashboard.py`
 
 Open `http://localhost:8501`. Upload any ultrasound image immediately, or run `python run_data_prep.py` to download BUSI and unlock the full dataset browser. Prefix commands with `HF_HUB_DISABLE_XET=1` if Hugging Face downloads stall.
 
