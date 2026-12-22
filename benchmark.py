@@ -67,6 +67,7 @@ def main() -> None:
     parser.add_argument("--skip-faithfulness", action="store_true")
     parser.add_argument("--smoke-test", action="store_true")
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
+    parser.add_argument("--resume", action="store_true", help="Resume from results/benchmark_partial.csv")
     args = parser.parse_args()
 
     torch.set_num_threads(os.cpu_count() or 1)
@@ -100,8 +101,17 @@ def main() -> None:
         test_df = test_df.iloc[sorted(idx)].reset_index(drop=True)
     busi_root = find_busi_root(DATA_RAW_DIR)
 
+    partial_path = out_dir / "benchmark_partial.csv"
     rows: List[Dict] = []
+    done_ids = set()
+    if args.resume and partial_path.exists():
+        prev_df = pd.read_csv(partial_path)
+        rows = prev_df.to_dict("records")
+        done_ids = set(prev_df["sample_id"].astype(str).unique())
+        print(f"Resuming from {partial_path}: {len(done_ids)} images already completed.", flush=True)
     for i, row in test_df.iterrows():
+        if str(row["sample_id"]) in done_ids:
+            continue
         with Image.open(busi_root / row["image_rel_path"]) as im:
             raw_gray = np.asarray(im.convert("L"), dtype=np.float32) / 255.0
         if crop_on:
@@ -169,11 +179,14 @@ def main() -> None:
                         "ins_auc": fr.get("ins_auc", np.nan),
                         "ins_aopc": fr.get("ins_aopc", np.nan),
                     })
+        pd.DataFrame(rows).to_csv(partial_path, index=False)
         print(f"  benchmarked {i+1}/{len(test_df)}: {row['sample_id']}", flush=True)
 
     df_out = pd.DataFrame(rows)
     csv_path = out_dir / "benchmark.csv"
     df_out.to_csv(csv_path, index=False)
+    if partial_path.exists():
+        partial_path.unlink()
 
     # Aggregate per-image means first for valid paired Wilcoxon tests across images
     img_avg = df_out.groupby(["sample_id", "method"], as_index=False)[["spearman", "topk_recall", "artifact_pct", "del_auc", "del_aopc", "ins_auc", "ins_aopc"]].mean()
