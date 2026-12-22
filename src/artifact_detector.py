@@ -110,25 +110,30 @@ def detect_crop_box(
     img_gray_01: np.ndarray,
     max_crop_frac: float = 0.18,
     dark_mean_thr: float = 0.06,
-    bright_mean_thr: float = 0.78,
-    bright_std_thr: float = 0.10,
+    bright_max_ratio: float = 0.90,
+    bright_std_thr: float = 0.12,
     bright_px_frac_thr: float = 0.35,
+    safety_margin_px: int = 4,
 ) -> Tuple[int, int, int, int]:
-    """Detect (top, bottom, left, right) crop bounds stripping dark borders & bright scale bars."""
+    """Detect (top, bottom, left, right) stripping dark borders & low-variance bright scale bars."""
     img = np.asarray(img_gray_01, dtype=np.float32)
     h, w = img.shape
     max_h = max(1, int(round(max_crop_frac * h)))
     max_w = max(1, int(round(max_crop_frac * w)))
+    img_max = max(float(img.max()), 1e-6)
+    bright_thr = max(0.75, bright_max_ratio * img_max)
 
     def _is_artifact_line(line: np.ndarray) -> bool:
         m = float(line.mean())
         s = float(line.std())
         bf = float((line >= 0.90).mean())
-        # Dark uniform edge OR near-constant bright bar OR scale bar dotted with bright ticks
+        # Dark uniform scanner frame
         if m <= dark_mean_thr and s <= 0.08:
             return True
-        if m >= bright_mean_thr and s <= bright_std_thr:
+        # Bright vertical/horizontal bar: mean > 90% of image max AND low variance
+        if m >= bright_thr and s <= bright_std_thr:
             return True
+        # Scale bar dotted with dense bright tick marks
         if bf >= bright_px_frac_thr:
             return True
         return False
@@ -146,7 +151,16 @@ def detect_crop_box(
     while (w - right) < max_w and _is_artifact_line(img[top:bot, right - 1]):
         right -= 1
 
-    # Always strip a safety 2px scanner frame if nothing triggered? No—leave clean scans untouched.
+    # Add small safety margin ONLY on edges where an artifact was actually detected
+    if top > 0:
+        top = min(max_h, top + safety_margin_px)
+    if bot < h:
+        bot = max(h - max_h, bot - safety_margin_px)
+    if left > 0:
+        left = min(max_w, left + safety_margin_px)
+    if right < w:
+        right = max(w - max_w, right - safety_margin_px)
+
     if bot - top < h // 2 or right - left < w // 2:
         return 0, h, 0, w
     return top, bot, left, right

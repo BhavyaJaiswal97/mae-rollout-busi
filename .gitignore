@@ -12,3 +12,5 @@ outputs/results_smoke/
 
 checkpoints/
 results_smoke/
+*.log
+results_stale_mae_shuffle/

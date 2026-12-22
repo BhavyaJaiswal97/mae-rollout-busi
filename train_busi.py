@@ -12,8 +12,10 @@ Settings match project protocol:
 from __future__ import annotations
 
 import argparse
+import atexit
 import json
 import math
+import os
 import time
 from pathlib import Path
 from typing import Dict, List, Tuple
@@ -178,6 +180,66 @@ def evaluate_split(model: nn.Module, loader: DataLoader, device: torch.device, m
     }
 
 
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def acquire_train_lock(lock_path: Path) -> None:
+    """Create atomic lockfile so only one train_busi.py runs at a time."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    if lock_path.exists():
+        try:
+            old_pid = int(lock_path.read_text(encoding="utf-8").strip().splitlines()[0])
+        except Exception:
+            old_pid = -1
+        if old_pid > 0 and _pid_alive(old_pid):
+            raise SystemExit(
+                f"[REFUSED] Another train_busi.py is already running (PID {old_pid}). "
+                f"Lock file: {lock_path}. Wait for it to finish or remove stale lock."
+            )
+        print(f"[WARN] Removing stale lock file from dead PID {old_pid}: {lock_path}")
+        lock_path.unlink(missing_ok=True)
+
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(f"{os.getpid()}\n{time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+
+    def _cleanup() -> None:
+        try:
+            if lock_path.exists():
+                first_line = lock_path.read_text(encoding="utf-8").strip().splitlines()[0]
+                if int(first_line) == os.getpid():
+                    lock_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    atexit.register(_cleanup)
+
+
+def freeze_first_n_blocks(model: nn.Module, n_freeze: int) -> Dict[str, int]:
+    """Freeze patch embeddings and the first n_freeze transformer blocks (0 = full fine-tune)."""
+    if n_freeze <= 0:
+        total = sum(p.numel() for p in model.parameters())
+        return {"frozen_params": 0, "trainable_params": total, "freeze_blocks": 0}
+
+    for name, param in model.named_parameters():
+        lid = _layer_id(name, model.model_kind, model.num_layers)
+        # lid=0 is embeddings/pos_embed; lid=1..n_freeze are first n_freeze transformer blocks
+        if lid <= n_freeze:
+            param.requires_grad = False
+        else:
+            param.requires_grad = True
+
+    trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    frozen = sum(p.numel() for p in model.parameters() if not p.requires_grad)
+    return {"frozen_params": frozen, "trainable_params": trainable, "freeze_blocks": int(n_freeze)}
+
+
 def train_one_model(
     model_kind: str,
     ckpt_out: Path,
@@ -193,6 +255,9 @@ def train_one_model(
     label_smoothing: float = 0.1,
     patience: int = 7,
     crop_artifacts: bool = True,
+    freeze_blocks: int = 0,
+    num_workers: int = 0,
+    max_minutes: float | None = None,
     seed: int = DEFAULT_SEED,
     smoke_test: bool = False,
 ) -> None:
@@ -202,7 +267,9 @@ def train_one_model(
     ckpt_out.parent.mkdir(parents=True, exist_ok=True)
 
     model = build_model(model_kind, num_classes=3, pretrained=not smoke_test, drop_rate=0.1).to(device)
+    freeze_info = freeze_first_n_blocks(model, freeze_blocks)
     mean, std = model.get_norm_stats()
+    print(f"[{model_kind}] freeze_blocks={freeze_info['freeze_blocks']} | trainable={freeze_info['trainable_params']/1e6:.2f}M | frozen={freeze_info['frozen_params']/1e6:.2f}M")
 
     tr_df = df[df["split"] == "train"].reset_index(drop=True)
     va_df = df[df["split"] == "val"].reset_index(drop=True)
@@ -218,7 +285,7 @@ def train_one_model(
         ds = CroppedBUSIDataset(sub_df, busi_root, build_busi_transforms(mean, std, is_train), crop_artifacts=crop_artifacts)
         gen = torch.Generator().manual_seed(seed)
         return DataLoader(ds, batch_size=min(batch_size, 4) if smoke_test else batch_size,
-                          shuffle=is_train, num_workers=0 if smoke_test else 2,
+                          shuffle=is_train, num_workers=0 if smoke_test else num_workers,
                           pin_memory=use_amp, generator=gen if is_train else None)
 
     tr_loader = _mk_loader(tr_df, True)
@@ -246,6 +313,8 @@ def train_one_model(
     bad_epochs = 0
     history = []
 
+    train_start = time.time()
+    ep_times: List[float] = []
     for epoch in range(1, epochs + 1):
         t0 = time.time()
         model.train()
@@ -266,8 +335,11 @@ def train_one_model(
 
         va_m = evaluate_split(model, va_loader, device, max_batches=2 if smoke_test else None)
         dt = time.time() - t0
-        history.append({"epoch": epoch, "train_loss": tr_loss / max(1, n_tr), "val_macro_f1": va_m["macro_f1"], "val_acc": va_m["accuracy"], "val_ece": va_m["ece"]})
-        print(f"[{model_kind}] Ep {epoch:02d}/{epochs} ({dt:.1f}s) | tr_loss={tr_loss/max(1,n_tr):.4f} | va_acc={va_m['accuracy']:.3f} va_f1={va_m['macro_f1']:.3f} va_ece={va_m['ece']:.3f}")
+        ep_times.append(dt)
+        avg_ep = sum(ep_times) / len(ep_times)
+        eta_min = (avg_ep * (epochs - epoch)) / 60.0
+        history.append({"epoch": epoch, "train_loss": tr_loss / max(1, n_tr), "val_macro_f1": va_m["macro_f1"], "val_acc": va_m["accuracy"], "val_ece": va_m["ece"], "sec": round(dt, 1)})
+        print(f"[{model_kind}] Ep {epoch:02d}/{epochs} ({dt:.1f}s, ETA {eta_min:.1f}m) | tr_loss={tr_loss/max(1,n_tr):.4f} | va_acc={va_m['accuracy']:.3f} va_f1={va_m['macro_f1']:.3f} va_ece={va_m['ece']:.3f}", flush=True)
 
         if va_m["macro_f1"] > best_val_f1:
             best_val_f1 = va_m["macro_f1"]
@@ -287,8 +359,11 @@ def train_one_model(
         else:
             bad_epochs += 1
             if bad_epochs >= patience:
-                print(f"[{model_kind}] Early stopping at epoch {epoch} (best val macro-F1={best_val_f1:.4f} @ ep {best_epoch}).")
+                print(f"[{model_kind}] Early stopping at epoch {epoch} (best val macro-F1={best_val_f1:.4f} @ ep {best_epoch}).", flush=True)
                 break
+        if max_minutes is not None and (time.time() - train_start) / 60.0 >= max_minutes:
+            print(f"[{model_kind}] Reached --max-minutes={max_minutes}; stopping gracefully and keeping best ckpt.", flush=True)
+            break
 
     # Final held-out test metrics from BEST validation checkpoint
     ck = torch.load(ckpt_out, map_location=device, weights_only=False)
@@ -305,7 +380,7 @@ def train_one_model(
         "settings": {
             "backbone_lr": backbone_lr, "head_lr": head_lr, "layer_decay": layer_decay,
             "label_smoothing": label_smoothing, "class_weights": cls_w.tolist(),
-            "batch_size": batch_size, "crop_artifacts": crop_artifacts, "seed": seed,
+            "batch_size": batch_size, "crop_artifacts": crop_artifacts, "freeze_blocks": freeze_blocks, "num_workers": num_workers, "max_minutes": max_minutes, "seed": seed,
             "smoke_test": smoke_test,
         },
         "leakage_check": leakage_report,
@@ -328,9 +403,24 @@ def main() -> None:
     parser.add_argument("--label-smoothing", type=float, default=0.1)
     parser.add_argument("--patience", type=int, default=7)
     parser.add_argument("--no-crop", action="store_true", help="Disable auto border/scale-bar crop")
+    parser.add_argument("--freeze-blocks", type=int, default=None, help="Freeze first N blocks (default: 8 on CPU, 0 on CUDA)")
+    parser.add_argument("--num-workers", type=int, default=None, help="DataLoader workers (default: 0 on CPU, 2 on CUDA)")
+    parser.add_argument("--max-minutes", type=float, default=None, help="Gracefully stop each model after N minutes")
+    parser.add_argument("--hold-lock-sec", type=float, default=0.0, help="Internal lock test hook")
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
     parser.add_argument("--smoke-test", action="store_true", help="1-epoch, 2-batch verification (writes to checkpoints/_smoke/)")
     args = parser.parse_args()
+
+    n_threads = os.cpu_count() or 1
+    torch.set_num_threads(n_threads)
+    dev_is_cuda = torch.cuda.is_available()
+    eff_freeze = (0 if dev_is_cuda else 8) if args.freeze_blocks is None else args.freeze_blocks
+    eff_workers = (2 if dev_is_cuda else 0) if args.num_workers is None else args.num_workers
+    lock_path = PROJECT_ROOT / "checkpoints" / ".train.lock"
+    acquire_train_lock(lock_path)
+    if args.hold_lock_sec > 0:
+        print(f"Holding lock {lock_path} for {args.hold_lock_sec}s (PID {os.getpid()})", flush=True)
+        time.sleep(args.hold_lock_sec)
 
     df = pd.read_csv(OUTPUT_DATA_DIR / "busi_manifest.csv")
     busi_root = find_busi_root(DATA_RAW_DIR)
@@ -354,6 +444,7 @@ def main() -> None:
             backbone_lr=args.backbone_lr, head_lr=args.head_lr,
             layer_decay=args.layer_decay, label_smoothing=args.label_smoothing,
             patience=args.patience, crop_artifacts=not args.no_crop,
+            freeze_blocks=eff_freeze, num_workers=eff_workers, max_minutes=args.max_minutes,
             seed=args.seed, smoke_test=args.smoke_test,
         )
 

@@ -68,3 +68,26 @@ def test_auto_crop_strips_bright_bar_and_dark_border():
     hm = np.zeros((224, 224), dtype=np.float32); hm[:, -8:] = 1.0
     rep = artifact_report(hm, img, flag_threshold_pct=30.0)
     assert rep["flagged"] and rep["border_pct"] > 99.0
+
+
+def test_model_b_no_token_shuffle_in_eval():
+    """Guard against HF ViTMAEEmbeddings shuffling patches when mask_ratio=0.0."""
+    from src.models import ordered_mae_noise
+    from src.rollout import extract_attentions
+    from scipy.stats import spearmanr
+
+    mb = build_model("model_b", num_classes=3, pretrained=False).eval()
+    x = torch.randn(1, 3, 224, 224)
+    with torch.no_grad():
+        noise = ordered_mae_noise(1, 196, device=x.device)
+        out = mb.backbone(pixel_values=x, noise=noise, output_attentions=True, return_dict=True)
+        assert out.ids_restore is not None and torch.equal(out.ids_restore[0], torch.arange(196))
+        # Call twice WITHOUT resetting RNG seed!
+        _, a1 = extract_attentions(mb, x)
+        _, a2 = extract_attentions(mb, x)
+        max_diff = (a1[-1] - a2[-1]).abs().max().item()
+        assert max_diff < 1e-6, f"Model B attention changed across identical calls: max_diff={max_diff}"
+        _, r1 = attention_rollout(mb, x, normalize=True)
+        _, r2 = attention_rollout(mb, x, normalize=True)
+        rho = float(spearmanr(r1[0].numpy().ravel(), r2[0].numpy().ravel()).statistic)
+        assert abs(rho - 1.0) < 1e-6, f"Model B 0% occlusion Spearman={rho} != 1.0"

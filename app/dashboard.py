@@ -86,18 +86,51 @@ def load_both_models(dataset_key: str, num_classes: int):
     for kind in ("model_a", "model_b"):
         ckpt_p, tier = _resolve_ckpt(spec_l.ckpt_dir, kind, dataset_key=dataset_key)
         model = build_model(kind, num_classes=num_classes, pretrained=(ckpt_p is None)).to(device)
+        best_f1 = None
         if ckpt_p is not None:
             ck = torch.load(ckpt_p, map_location=device, weights_only=False)
-            model.load_state_dict(ck["model"], strict=True)
+            sd = ck["model"] if isinstance(ck, dict) and "model" in ck else ck
+            head_key = "backbone.head.weight" if kind == "model_a" else "head.weight"
+            if head_key in sd:
+                assert sd[head_key].shape[0] == num_classes, (
+                    f"Head shape mismatch for {kind}: ckpt has {sd[head_key].shape[0]} classes, expected {num_classes}"
+                )
+            model.load_state_dict(sd, strict=True)
+            best_f1 = ck.get("best_val_f1") if isinstance(ck, dict) else None
         model.eval()
         out[kind] = {
             "model": model,
             "norm": model.get_norm_stats(),
             "tier": tier,
+            "best_val_f1": float(best_f1) if best_f1 is not None else None,
             "ckpt_path": str(ckpt_p) if ckpt_p else "pretrained",
             "weights_hash": _file_sha256_short(ckpt_p),
         }
     return out, device
+
+
+
+@st.cache_data(show_spinner=False)
+def _cached_e3_and_metrics(
+    img_hash: str,
+    seed: int,
+    occ_pct: int,
+    k_vars: int,
+    lam_val: float,
+    weights_hash: str,
+    crop_flag: bool,
+    r_bar_o: np.ndarray,
+    var_o: np.ndarray,
+    r_bar_c: np.ndarray,
+    var_c: np.ndarray,
+    prb: np.ndarray,
+    prb_o: np.ndarray,
+) -> Tuple[np.ndarray, np.ndarray, Dict, float]:
+    e3_o = apply_variance_penalty(r_bar_o, var_o, lam=lam_val, normalize=True)
+    e3_c = apply_variance_penalty(r_bar_c, var_c, lam=lam_val, normalize=True)
+    st3_d = compute_stability_metrics(e3_o, e3_c, prb, prb_o, top_k_frac=0.20)
+    inst = topk_instability_score(r_bar_o, var_o, top_k_frac=0.20)
+    return e3_o, e3_c, st3_d, float(inst)
 
 
 def _fmt_all_probs(probs: np.ndarray, class_names) -> str:
@@ -283,8 +316,26 @@ busi_root = DATA_IMG_ROOT
 ckpt_a_p, tier_a = _resolve_ckpt(SPEC.ckpt_dir, "model_a", dataset_key=DATASET_KEY)
 ckpt_b_p, tier_b = _resolve_ckpt(SPEC.ckpt_dir, "model_b", dataset_key=DATASET_KEY)
 w_hash = f"{_file_sha256_short(ckpt_a_p)}-{_file_sha256_short(ckpt_b_p)}"
+def _read_f1_hint(ckpt_p: Optional[Path]) -> Optional[float]:
+    if ckpt_p is None:
+        return None
+    m_json = ckpt_p.with_name(ckpt_p.stem + "_metrics.json")
+    if m_json.exists():
+        try:
+            md = json.loads(m_json.read_text(encoding="utf-8"))
+            return float(md.get("val_metrics", {}).get("macro_f1"))
+        except Exception:
+            pass
+    return None
+
 if tier_a == "full" and tier_b == "full":
-    chip = '<span class="status-chip status-full">FULL CHECKPOINTS · GPU</span>'
+    fa, fb = _read_f1_hint(ckpt_a_p), _read_f1_hint(ckpt_b_p)
+    if fa is not None and fb is not None:
+        chip = f'<span class="status-chip status-full">TRAINED: F1 {fa:.2f} / {fb:.2f}</span>'
+    elif fa is not None:
+        chip = f'<span class="status-chip status-full">TRAINED: F1 {fa:.2f}</span>'
+    else:
+        chip = '<span class="status-chip status-full">TRAINED CHECKPOINTS</span>'
 else:
     chip = f'<span class="status-chip status-demo">DEMO WEIGHTS · {tier_a.upper()}/{tier_b.upper()}</span>'
 
@@ -395,6 +446,13 @@ with tabs[0]:
             img_raw = img_before_crop
 
         img_hash = hashlib.sha256(np.round(img_raw, 4).tobytes()).hexdigest()[:12]
+        try:
+            _out_dbg = PROJECT_ROOT / "outputs"
+            _out_dbg.mkdir(parents=True, exist_ok=True)
+            Image.fromarray(np.clip(img_raw * 255.0, 0, 255).round().astype(np.uint8)).save(_out_dbg / "last_model_input.png")
+            print(f"[TENSOR] sample={sample_id} crop={crop_borders} box={crop_box} xa={tuple(xa.shape)} xb={tuple(xb.shape)} img_hash={img_hash}", flush=True)
+        except Exception:
+            pass
         set_seed(seed_val, deterministic=True)
         ma.eval(); mb.eval()
         with st.spinner("Computing Attention Rollout & mask-aware OC-WAR..."):
@@ -1005,6 +1063,8 @@ with tabs[3]:
                         "Verdict": d["verdict"],
                     })
             st.dataframe(pd.DataFrame(_crows), width="stretch", hide_index=True)
+            if _bm.get("conclusion"):
+                st.info(_bm["conclusion"])
             _bcsv = _bm_dir / "benchmark.csv"
             if _bcsv.exists():
                 _bdf = pd.read_csv(_bcsv)

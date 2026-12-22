@@ -7,6 +7,7 @@ for E3 vs E2 and E1 vs E2. Strictly never labels a difference "improved" unless 
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 from typing import Dict, List, Tuple
 
@@ -52,7 +53,7 @@ def _verdict_from_ci(diff_ci: Dict[str, float], higher_is_better: bool = True) -
         return "improved" if higher_is_better else "worse"
     if hi < 0.0:
         return "worse" if higher_is_better else "improved"
-    return "inconclusive_ci_includes_zero"
+    return "no significant difference"
 
 
 def main() -> None:
@@ -68,6 +69,7 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
     args = parser.parse_args()
 
+    torch.set_num_threads(os.cpu_count() or 1)
     set_seed(args.seed, deterministic=True)
     device = get_device()
     crop_on = not args.no_crop
@@ -213,6 +215,18 @@ def main() -> None:
         "n_boot": n_boot,
         "summary": summary_stats,
         "comparisons": comparisons,
+        "conclusion": (
+            f"E3 vs E2 Spearman: {comparisons['E3_vs_E2']['spearman']['verdict']} "
+            f"(diff={comparisons['E3_vs_E2']['spearman']['diff_ci']['estimate']:+.3f}, "
+            f"95% CI [{comparisons['E3_vs_E2']['spearman']['diff_ci']['ci_lo']:+.3f}, "
+            f"{comparisons['E3_vs_E2']['spearman']['diff_ci']['ci_hi']:+.3f}], "
+            f"p={comparisons['E3_vs_E2']['spearman']['wilcoxon']['p_value']:.4f}). "
+            f"E1 vs E2 Spearman: {comparisons['E1_vs_E2']['spearman']['verdict']} "
+            f"(diff={comparisons['E1_vs_E2']['spearman']['diff_ci']['estimate']:+.3f}, "
+            f"95% CI [{comparisons['E1_vs_E2']['spearman']['diff_ci']['ci_lo']:+.3f}, "
+            f"{comparisons['E1_vs_E2']['spearman']['diff_ci']['ci_hi']:+.3f}], "
+            f"p={comparisons['E1_vs_E2']['spearman']['wilcoxon']['p_value']:.4f})."
+        ),
         "note": "Never claim 'improved' unless the 95% bootstrap CI of the paired difference strictly excludes zero.",
     }
     json_path = out_dir / "benchmark.json"

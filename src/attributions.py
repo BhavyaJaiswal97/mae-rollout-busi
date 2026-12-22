@@ -7,6 +7,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 
+from src.models import ordered_mae_noise
 from src.rollout import attention_rollout, upsample_map
 
 
@@ -47,7 +48,9 @@ def _forward_with_retained_attentions(
         handles = [blk.attn.attn_drop.register_forward_hook(_cap) for blk in model.backbone.blocks]
         logits = model(x)
     elif model.model_kind == "model_b":
-        out = model.backbone(pixel_values=x, output_attentions=True, return_dict=True)
+        n_patches = model.backbone.embeddings.patch_embeddings.num_patches
+        noise = ordered_mae_noise(x.shape[0], n_patches, device=x.device)
+        out = model.backbone(pixel_values=x, noise=noise, output_attentions=True, return_dict=True)
         tokens = out.last_hidden_state
         assert tokens.shape[1] == 197, f"Expected 197 tokens, got {tokens.shape[1]} (check mask_ratio=0.0)"
         for a in out.attentions:

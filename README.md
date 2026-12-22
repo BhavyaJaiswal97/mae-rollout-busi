@@ -118,6 +118,17 @@ All final test metrics are **TBD** pending full 25-epoch fine-tuning and evaluat
 - `src/metrics.py`, `src/mae_inpainter.py`, `src/error_detector.py`, `src/plotting.py` — Metrics, stats, C2 MAE inpainter, C3 error detector, figures.
 - `run_data_prep.py`, `run_finetune.py`, `run_experiments.py` — CLI entrypoints.
 
+## Exact Run Order (train -> app -> benchmark)
+
+1. Train real checkpoints (saves `checkpoints/sup_vit_busi.pth`, `checkpoints/mae_vit_busi.pth`, and `*_metrics.json`):
+   `source .venv/bin/activate && python -u train_busi.py --model sup --epochs 6 --batch-size 8 --patience 3 --layer-decay 0.65 --freeze-blocks 8 && python -u train_busi.py --model mae --epochs 6 --batch-size 8 --patience 3 --layer-decay 0.65 --freeze-blocks 8`
+2. Launch the interactive dashboard (automatically loads the trained checkpoints and removes `DEMO WEIGHTS`):
+   `source .venv/bin/activate && streamlit run app/dashboard.py`
+3. Run the full statistical benchmark (116 test images, 5 mask seeds, 20/40/60% occlusion, 1000-resample 95% bootstrap CI, paired Wilcoxon tests, deletion/insertion AUC and AOPC):
+   `source .venv/bin/activate && python -u benchmark.py --max-images 116 --n-seeds 5 --n-boot 1000`
+4. Verify reproducibility tests:
+   `source .venv/bin/activate && python -m pytest -v tests/test_determinism.py`
+
 ## Setup and Usage
 
 1. Install: `python3 -m venv .venv && source .venv/bin/activate && pip install -r requirements.txt`

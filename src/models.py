@@ -15,6 +15,11 @@ MODEL_A_NAME = "vit_base_patch16_224"
 MODEL_B_NAME = "facebook/vit-mae-base"
 
 
+def ordered_mae_noise(batch_size: int, num_patches: int = 196, device: torch.device | None = None) -> torch.Tensor:
+    """Deterministic increasing noise so ViTMAEEmbeddings.random_masking() preserves raster patch order 0..L-1."""
+    return torch.arange(num_patches, device=device, dtype=torch.float32).unsqueeze(0).expand(batch_size, -1)
+
+
 class TimmViTForClassification(nn.Module):
     """Model A: supervised ImageNet-pretrained ViT-B/16 (CLS-token head, fused_attn disabled)."""
 
@@ -87,7 +92,10 @@ class MAEForClassification(nn.Module):
         self._verified_seq_len = False
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        out = self.backbone(pixel_values=x, output_attentions=False, return_dict=True)
+        # CRITICAL: HF ViTMAEEmbeddings.random_masking() shuffles all 196 patches even when mask_ratio=0.0!
+        n_patches = self.backbone.embeddings.patch_embeddings.num_patches
+        noise = ordered_mae_noise(x.shape[0], n_patches, device=x.device)
+        out = self.backbone(pixel_values=x, noise=noise, output_attentions=False, return_dict=True)
         tokens = out.last_hidden_state
         if not self._verified_seq_len:
             assert tokens.shape[1] == 197, (
@@ -194,8 +202,14 @@ def verify_model_attention(model: nn.Module, device: torch.device) -> None:
                 h.remove()
         attns = captured
     else:
-        out = model.backbone(pixel_values=x, output_attentions=True, return_dict=True)
+        n_patches = model.backbone.embeddings.patch_embeddings.num_patches
+        noise = ordered_mae_noise(x.shape[0], n_patches, device=x.device)
+        out = model.backbone(pixel_values=x, noise=noise, output_attentions=True, return_dict=True)
         assert out.last_hidden_state.shape == (2, 197, 768), f"Unexpected hidden shape: {out.last_hidden_state.shape}"
+        expected = torch.arange(n_patches, device=x.device)
+        assert out.ids_restore is not None and torch.equal(out.ids_restore[0], expected), (
+            "Model B patch tokens were shuffled! Check ordered_mae_noise."
+        )
         logits = model.head(model.head_norm(out.last_hidden_state[:, 0]))
         attns = list(out.attentions)
 

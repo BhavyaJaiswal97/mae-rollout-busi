@@ -8,6 +8,8 @@ import numpy as np
 import torch
 import torch.nn as nn
 
+from src.models import ordered_mae_noise
+
 
 @torch.no_grad()
 def extract_attentions(model: nn.Module, x: torch.Tensor) -> Tuple[torch.Tensor, List[torch.Tensor]]:
@@ -28,7 +30,10 @@ def extract_attentions(model: nn.Module, x: torch.Tensor) -> Tuple[torch.Tensor,
                 h.remove()
         attns = captured
     elif model.model_kind == "model_b":
-        out = model.backbone(pixel_values=x, output_attentions=True, return_dict=True)
+        # CRITICAL: pass ordered noise so HF ViTMAEEmbeddings does not randomly permute patches when mask_ratio=0.0
+        n_patches = model.backbone.embeddings.patch_embeddings.num_patches
+        noise = ordered_mae_noise(x.shape[0], n_patches, device=x.device)
+        out = model.backbone(pixel_values=x, noise=noise, output_attentions=True, return_dict=True)
         tokens = out.last_hidden_state
         assert tokens.shape[1] == 197, f"Expected 197 tokens, got {tokens.shape[1]} (check mask_ratio=0.0)"
         logits = model.head(model.head_norm(tokens[:, 0]))
